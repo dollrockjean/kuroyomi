@@ -84,16 +84,18 @@ KOKORO_VOICES = [
     {"id": "bf_isabella", "name": "Isabella", "desc": "Bright British"},
     # The second engine: VoiceStudio's OmniVoice, running on this same PC. "vs_" ids are rendered by
     # it; when it is down the BYoB server asks again with the Kokoro default (see server.py).
-    {"id": "vs_default", "name": "Studio", "desc": "New voice (OmniVoice), PC only"},
+    {"id": "vs_default", "name": "Studio", "desc": "American male, best quality, PC only"},
 ]
 VALID_KOKORO = {v["id"] for v in KOKORO_VOICES}
 DEFAULT_VOICE = "am_michael"
 VS_URL = os.environ.get("OMNIVOICE_URL", "http://127.0.0.1:3900").rstrip("/")
 VS_KEY_FILE = os.environ.get("BYOB_VS_KEY_FILE") or os.path.join(HOME, "claude-work", "voicestudio", "api-key.txt")
 VS_TIMEOUT = 90
-# Quality and style sent with every Studio request. The app default is 16 unmasking steps; 32 is the
-# model's documented quality preset. Override with OMNIVOICE_PARAMS='{"num_step": 64, ...}'.
-VS_PARAMS = {"num_step": 48, "guidance_scale": 3.0, "instruct": "male, american accent, moderate pitch"}
+# Quality and style sent with every Studio request: exactly the clip Rocco picked in the Studio Voice
+# Lab (2026-11-28): male, American, moderate pitch, 32 unmasking steps (the model's quality preset),
+# default guidance, seed 7. The fixed seed keeps the same voice from line to line; without it the
+# voice-design model can drift between sentences. Override with OMNIVOICE_PARAMS='{"num_step": 64}'.
+VS_PARAMS = {"num_step": 32, "seed": 7, "instruct": "male, moderate pitch, american accent"}
 try:
     VS_PARAMS.update(json.loads(os.environ.get("OMNIVOICE_PARAMS") or "{}"))
 except ValueError:
@@ -423,7 +425,13 @@ class Renderer:
         try:
             chunks = []
             sr = self.engine.sample_rate
-            for piece in split_sentences(pronounce.fix(text, cmu=voice.startswith("vs_"))):
+            studio = voice.startswith("vs_")
+            changes = []
+            spoken = pronounce.fix(text, mode="studio" if studio else "kokoro", log=changes)
+            if studio and changes:
+                # One line per Studio clip: which homographs were respelled and how (listen-check aid).
+                log("studio respell: " + ", ".join("%s->%s" % c for c in changes))
+            for piece in split_sentences(spoken):
                 if voice.startswith("vs_"):
                     pcm, sr = vs_pcm(piece, voice)
                 else:

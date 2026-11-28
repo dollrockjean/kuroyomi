@@ -16,7 +16,7 @@ import json
 import os
 import re
 
-VERSION = "p4"  # part of the audio cache key: bump when a rule changes so old audio is redone
+VERSION = "p5"  # part of the audio cache key: bump when a rule changes so old audio is redone
 
 MODALS = {"to", "will", "would", "can", "could", "should", "must", "may", "might", "shall", "do",
           "does", "did", "don't", "didn't", "doesn't", "can't", "cannot", "won't", "wouldn't",
@@ -52,13 +52,26 @@ def _cap(src, word):
 
 
 # For engines that take explicit sounds (VoiceStudio OmniVoice reads CMU phonemes in brackets) the same
-# decisions are written as exact sounds instead of a respelling.
+# decisions can be written as exact sounds. Kept for reference: Rocco heard sound-coded clips on
+# 2026-11-28 and read/read and bass/bass were still wrong, so Studio gets respellings instead (STUDIO).
 CMU = {"led": "[L EH1 D]", "red": "[R EH1 D]", "cloze": "[K L OW1 Z]", "wownd": "[W AW1 N D]",
        "wynd": "[W AY1 N D]", "dohv": "[D OW1 V]", "bough": "[B AW1]", "mynute": "[M AY0 N UW1 T]",
        "bas": "[B AE1 S]"}
 
+# Studio (OmniVoice) is a neural voice that guesses each homograph on its own and often guesses wrong
+# both ways. So for Studio every reading is written out, the usual one too, in a spelling with only
+# one way to say it. Key = the decision made by the rules below (None = the usual reading).
+STUDIO = {
+    ("lead", "led"): "led", ("lead", None): "leed",
+    ("read", "red"): "red", ("read", None): "reed",
+    ("minute", "mynute"): "my-noot",
+    ("wind", "wynd"): "wined",
+    ("bass", "bas"): "bass", ("bass", None): "base",  # fish keeps its own spelling once "base" is the instrument
+    ("close", "cloze"): "cloze", ("wound", "wownd"): "wownd", ("dove", "dohv"): "dohv",
+    ("bow", "bough"): "bough",
+}
 
-def _fix_sentence(sentence, in_quote, cmu=False):
+def _fix_sentence(sentence, in_quote, mode="kokoro", log=None):
     toks = re.findall(r"[A-Za-z']+|[^A-Za-z']+", sentence)
     words = [(i, t) for i, t in enumerate(toks) if re.match(r"[A-Za-z']", t)]
     for n, (i, t) in enumerate(words):
@@ -117,8 +130,20 @@ def _fix_sentence(sentence, in_quote, cmu=False):
                        "out", "his", "her", "their", "my", "your"} or prev in MODALS | {"deep",
                                                                                       "low", "slight"}:
                 new = "bough"
-        if new:
-            toks[i] = CMU[new] if cmu else _cap(t, new)
+        if mode == "studio":
+            out = STUDIO.get((w, new))
+            if out is None and new and (w, new) not in STUDIO:
+                out = new
+        elif mode == "cmu":
+            out = CMU.get(new) if new else None
+        else:
+            out = new
+        if out:
+            if mode != "cmu":
+                out = _cap(t, out)
+            toks[i] = out
+            if log is not None:
+                log.append((t, out))
     return "".join(toks)
 
 
@@ -171,9 +196,13 @@ def user_version():
     return str(len(m)) + ":" + str(_user["mtime"] or 0)
 
 
-def fix(text, cmu=False):
+def fix(text, cmu=False, mode=None, log=None):
+    """Text ready for an engine. mode: "kokoro" (default, respell the unusual reading for espeak),
+    "studio" (respell every homograph reading for VoiceStudio) or "cmu" (exact CMU sounds).
+    log, if a list, gets one (original word, respelled) pair per change."""
     if not text:
         return text
+    mode = mode or ("cmu" if cmu else "kokoro")
     out = []
     in_quote = False
     for part in re.split(r'(["“”])', text):
@@ -184,9 +213,9 @@ def fix(text, cmu=False):
             out.append(part)
             continue
         sentences = re.split(r"(?<=[.!?])(\s+)", part)
-        out.append("".join(s if s.isspace() else _fix_sentence(s, in_quote, cmu) for s in sentences))
+        out.append("".join(s if s.isspace() else _fix_sentence(s, in_quote, mode, log) for s in sentences))
     text = "".join(out)
-    if not cmu:
+    if mode != "cmu":
         text = respell_interjections(text)
     m = _user_map()
     if m:
