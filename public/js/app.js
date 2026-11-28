@@ -1401,7 +1401,9 @@ const App = {
       const btn = e.target.closest('[data-engine-option]');
       if (!btn || typeof TTSEngine === 'undefined' || typeof TTSEngine.setEngineMode !== 'function') return;
       e.preventDefault();
-      TTSEngine.setEngineMode(btn.getAttribute('data-engine-option'));
+      const opt = btn.getAttribute('data-engine-option');
+      if (typeof TTSEngine.pickEngineOption === 'function') TTSEngine.pickEngineOption(opt);
+      else TTSEngine.setEngineMode(opt);
     });
 
     document.querySelectorAll('.choice-btn.font-btn').forEach(btn => {

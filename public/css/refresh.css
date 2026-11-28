@@ -1035,7 +1035,7 @@ body {
 
 .engine-seg {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 3px;
   padding: 3px;
   border-radius: 11px;
@@ -1061,6 +1061,15 @@ body {
 .engine-seg-btn.active {
   background: var(--accent);
   color: var(--accent-text);
+}
+
+.studio-locked {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.studio-lock-note {
+  margin: 4px 0 0;
 }
 
 .engine-seg-compact .engine-seg-btn {

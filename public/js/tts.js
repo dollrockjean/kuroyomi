@@ -1302,7 +1302,7 @@ const TTSEngine = {
     { id: 'bm_lewis', name: 'Lewis', desc: 'gravelly British' },
     { id: 'bf_emma', name: 'Emma', desc: 'refined British' },
     { id: 'bf_isabella', name: 'Isabella', desc: 'bright British' },
-    { id: 'vs_default', name: 'Studio', desc: 'new voice, PC only' }
+    { id: 'vs_default', name: 'Studio', desc: 'American male, best quality, PC only' }
   ],
 
   populateKokoroVoiceSelect() {
@@ -1444,6 +1444,39 @@ const TTSEngine = {
       kv = (s && s.kokoro_voice) || (window.ReaderSettings && window.ReaderSettings.kokoro_voice) || '';
     }
     this.kokoroVoice = kv || '';
+  },
+
+  STUDIO_VOICE: 'vs_default',
+
+  // Studio is the PC engine with its one fixed voice; true while that is what he has picked.
+  isStudio() {
+    return this.engineMode === 'kokoro' && this.kokoroVoice === this.STUDIO_VOICE;
+  },
+
+  // The engine switch's Studio button: Kokoro engine + the Studio voice. Kokoro from Studio goes back
+  // to the narrator he had before Studio.
+  pickEngineOption(opt) {
+    if (opt === 'studio') {
+      if (this.kokoroVoice !== this.STUDIO_VOICE) {
+        try { localStorage.setItem('byob_kokoro_voice_before_studio', this.kokoroVoice || ''); } catch (e) {}
+      }
+      if (this.engineMode === 'kokoro') { this.setKokoroVoice(this.STUDIO_VOICE); this.updateEngineUI(); return; }
+      this.kokoroVoice = this.STUDIO_VOICE;
+      try { localStorage.setItem('byob_kokoro_voice', this.kokoroVoice); } catch (e) {}
+      this.persistEngineSetting('kokoro_voice', this.kokoroVoice);
+      this.setEngineMode('kokoro');
+      return;
+    }
+    if (opt === 'kokoro' && this.kokoroVoice === this.STUDIO_VOICE) {
+      let prev = '';
+      try { prev = localStorage.getItem('byob_kokoro_voice_before_studio') || ''; } catch (e) {}
+      if (prev === this.STUDIO_VOICE) prev = '';
+      if (this.engineMode === 'kokoro') { this.setKokoroVoice(prev); this.updateEngineUI(); return; }
+      this.kokoroVoice = prev;
+      try { localStorage.setItem('byob_kokoro_voice', prev); } catch (e) {}
+      this.persistEngineSetting('kokoro_voice', prev);
+    }
+    this.setEngineMode(opt);
   },
 
   setEngineMode(mode) {
@@ -1781,7 +1814,9 @@ const TTSEngine = {
   updateEngineUI() {
     const live = this.kokoroUsable();
     document.querySelectorAll('[data-engine-option]').forEach(btn => {
-      const on = btn.getAttribute('data-engine-option') === this.engineMode;
+      const opt = btn.getAttribute('data-engine-option');
+      const studio = this.isStudio();
+      const on = opt === 'studio' ? studio : (opt === 'kokoro' ? (this.engineMode === 'kokoro' && !studio) : opt === this.engineMode);
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
@@ -1811,6 +1846,50 @@ const TTSEngine = {
     const pitchNote = document.getElementById('ttsPitchKokoroNote');
     const pitchDisplay = (this.engineMode === 'edge') ? 'none' : '';
     if (pitchNote && pitchNote.style.display !== pitchDisplay) pitchNote.style.display = pitchDisplay;
+    this.applyStudioLocks();
+  },
+
+  // Studio has one fixed voice and pitch, so the voice lists and pitch controls are grayed with the
+  // reason while it is picked. Speed (played back in the browser), the engine switch, Test Voice and
+  // everything else stay live.
+  STUDIO_LOCKS: [
+    { ids: ['ttsVoiceSelect', 'audiobookModalVoiceSelect', 'audiobookCogVoiceSelect'],
+      why: 'Studio uses one fixed voice. Pick Kokoro to choose a narrator.' },
+    { ids: ['ttsPitchSlider', 'audiobookModalPitchSlider', 'audiobookCogPitchSlider', 'audiobookPitchResetBtn'],
+      why: 'Studio has one fixed pitch.', noteless: ['audiobookPitchResetBtn', 'ttsPitchSlider'] }
+  ],
+
+  applyStudioLocks() {
+    if (typeof document === 'undefined') return;
+    const studio = this.isStudio();
+    this.STUDIO_LOCKS.forEach(group => {
+      group.ids.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (el.disabled !== studio) el.disabled = studio;
+        el.classList.toggle('studio-locked', studio);
+        if (studio) el.setAttribute('title', group.why);
+        else if (el.getAttribute('title') === group.why) el.removeAttribute('title');
+        if (group.noteless && group.noteless.indexOf(id) !== -1) return;
+        let note = document.getElementById(id + 'StudioNote');
+        if (!note && studio) {
+          note = document.createElement('p');
+          note.id = id + 'StudioNote';
+          note.className = 'engine-note studio-lock-note';
+          note.textContent = group.why;
+          const row = el.closest('.audiobook-compact-row');
+          const par = el.parentElement;
+          const anchor = row || ((par && par.children.length > 1 && par.style.display === 'flex') ? par : el);
+          anchor.insertAdjacentElement('afterend', note);
+        }
+        if (note) note.style.display = studio ? '' : 'none';
+      });
+    });
+    const pitchNote = document.getElementById('ttsPitchKokoroNote');
+    if (pitchNote) {
+      const txt = studio ? 'Studio has one fixed pitch.' : 'Pitch applies to Edge voices only.';
+      if (pitchNote.textContent !== txt) pitchNote.textContent = txt;
+    }
   },
 
   markKokoroDown(why) {
