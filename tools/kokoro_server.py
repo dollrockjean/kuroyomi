@@ -90,7 +90,7 @@ VALID_KOKORO = {v["id"] for v in KOKORO_VOICES}
 DEFAULT_VOICE = "am_michael"
 VS_URL = os.environ.get("OMNIVOICE_URL", "http://127.0.0.1:3900").rstrip("/")
 VS_KEY_FILE = os.environ.get("BYOB_VS_KEY_FILE") or os.path.join(HOME, "claude-work", "voicestudio", "api-key.txt")
-VS_TIMEOUT = 90
+VS_TIMEOUT = 15  # per sentence (1-6 s when healthy); a busy card fails fast and Kokoro reads it
 # Quality and style sent with every Studio request: exactly the clip Rocco picked in the Studio Voice
 # Lab (2026-11-28): male, American, moderate pitch, 32 unmasking steps (the model's quality preset),
 # default guidance, seed 7. The fixed seed keeps the same voice from line to line; without it the
@@ -105,7 +105,16 @@ except ValueError:
 GPU_ERROR_RE = re.compile(r"CUDA|CUBLAS|cudnn|out of memory|GPU", re.I)
 # Studio health for /health: the supervisor restarts VoiceStudio when it keeps failing (its CUDA state
 # can stay broken after the card ran out of memory, answering 503 to everything until restarted).
-VS_STATE = {"fails": 0, "last_fail": 0.0, "last_ok": 0.0, "last_error": ""}
+VS_STATE = {"fails": 0, "last_fail": 0.0, "last_ok": 0.0, "last_error": "", "cool_until": 0.0}
+# When Studio is slow or failing (a game holding the graphics card), stop asking it for a while and
+# answer at once, so the BYoB server reads that paragraph with Kokoro instead of making the listener
+# wait out its timeout. One sentence slower than VS_SLOW_SECONDS, or any failure, starts the pause.
+VS_SLOW_SECONDS = 12
+VS_COOLDOWN_SECONDS = 120
+
+
+class StudioResting(Exception):
+    pass
 
 
 # The PC can be reached on a fixed address through its named Cloudflare tunnel, as
@@ -142,6 +151,9 @@ def vs_pcm(text, voice):
                        "response_format": "wav", **VS_PARAMS}).encode("utf-8")
     req = urllib.request.Request(VS_URL + "/v1/audio/speech", data=body, headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + vs_key()})
+    if time.time() < VS_STATE["cool_until"]:
+        raise StudioResting("Studio is resting (slow or failing a moment ago)")
+    t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=VS_TIMEOUT) as r:
             raw = r.read()
@@ -149,9 +161,13 @@ def vs_pcm(text, voice):
         VS_STATE["fails"] += 1
         VS_STATE["last_fail"] = time.time()
         VS_STATE["last_error"] = ("%s: %s" % (type(exc).__name__, exc))[:200]
+        VS_STATE["cool_until"] = time.time() + VS_COOLDOWN_SECONDS
         raise
     VS_STATE["fails"] = 0
     VS_STATE["last_ok"] = time.time()
+    if time.time() - t0 > VS_SLOW_SECONDS:
+        VS_STATE["cool_until"] = time.time() + VS_COOLDOWN_SECONDS
+        log("Studio took %.1fs for one sentence; resting it for %ds" % (time.time() - t0, VS_COOLDOWN_SECONDS))
     with wave.open(io.BytesIO(raw)) as w:
         sr, ch, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
         frames = w.readframes(w.getnframes())
@@ -687,6 +703,7 @@ class Handler(BaseHTTPRequestHandler):
                 "studio_fails": VS_STATE["fails"],
                 "studio_last_fail": VS_STATE["last_fail"],
                 "studio_last_error": VS_STATE["last_error"],
+                "studio_resting": time.time() < VS_STATE["cool_until"],
             })
             return
 
@@ -804,11 +821,14 @@ def warm_studio(tries=20, wait=30):
         return
     for _ in range(tries):
         try:
+            VS_STATE["cool_until"] = 0.0
             vs_pcm("Ready.", "vs_default")
+            VS_STATE["cool_until"] = 0.0  # the slow first load is expected: no rest for it
             log("Studio warmed up")
             return
         except Exception:  # noqa: BLE001 - not up yet, or still loading
             VS_STATE["fails"] = 0  # a backend still starting is not a broken one: no restart for it
+            VS_STATE["cool_until"] = 0.0
             time.sleep(wait)
 
 
@@ -817,7 +837,8 @@ def main():
     ap.add_argument("--port", type=int, default=int(os.environ.get("KOKORO_PORT", DEFAULT_PORT)))
     ap.add_argument("--data", default=os.environ.get("KOKORO_DATA", DEFAULT_DATA))
     ap.add_argument("--models", default=None)
-    ap.add_argument("--cpu", action="store_true", help="skip the graphics card")
+    ap.add_argument("--cpu", action="store_true", help="skip the graphics card (the default)")
+    ap.add_argument("--gpu", action="store_true", help="use the graphics card for Kokoro")
     ap.add_argument("--token", default=os.environ.get("KOKORO_TOKEN", ""))
     ap.add_argument("--allow-origin", default="",
                     help="a web page allowed to call this directly; off by default")
@@ -828,7 +849,12 @@ def main():
     pronounce.set_user_file(os.path.join(args.data, "pronunciations.json"))
     os.makedirs(args.data, exist_ok=True)
 
-    engine = Engine(models, prefer_gpu=not args.cpu)
+    # Kokoro runs on the processor by default (2026-12-03). It is nearly as fast there (5.6x real time
+    # with Forza Horizon running, vs 6.8x on an idle card), and a game that fills the card made the
+    # card version crawl (23 s a line) or break outright (CUDA out of memory). The card is left to
+    # games and to Studio. --gpu or BYOB_KOKORO_GPU=1 puts Kokoro back on the card.
+    use_gpu = (args.gpu or os.environ.get("BYOB_KOKORO_GPU") == "1") and not args.cpu
+    engine = Engine(models, prefer_gpu=use_gpu)
     cache = Cache(cache_dir)
     Handler.engine = engine
     Handler.cache = cache

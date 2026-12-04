@@ -114,6 +114,25 @@ class SupervisorHeal(unittest.TestCase):
         self.assertEqual(self.killed, [])
 
 
+class StudioRests(unittest.TestCase):
+    def setUp(self):
+        kserv.VS_STATE.update(fails=0, cool_until=0.0)
+
+    def test_failure_makes_studio_rest_and_answer_at_once(self):
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(TimeoutError):
+                kserv.vs_pcm("Hello.", "vs_default")
+        self.assertGreater(kserv.VS_STATE["cool_until"], 0)
+        with mock.patch("urllib.request.urlopen") as never:
+            with self.assertRaises(kserv.StudioResting):
+                kserv.vs_pcm("Hello.", "vs_default")
+            never.assert_not_called()
+
+    def test_kokoro_defaults_to_the_processor(self):
+        src = open(os.path.join(ROOT, "tools", "kokoro_server.py"), encoding="utf-8").read()
+        self.assertIn('use_gpu = (args.gpu or os.environ.get("BYOB_KOKORO_GPU") == "1") and not args.cpu', src)
+
+
 class StudioWaits(unittest.TestCase):
     def test_app_waits_longer_for_studio(self):
         js = open(os.path.join(ROOT, "public", "js", "tts.js"), encoding="utf-8").read()
