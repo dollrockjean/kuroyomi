@@ -65,6 +65,7 @@ const TTSEngine = {
   ENGINE_PROBE_TIMEOUT_MS: 20000,   // the free host sleeps and wakes slowly; 6 s called it dead
   ENGINE_RETRY_MS: [2000, 4000, 8000, 15000, 30000],  // keep asking until the PC turns up
   KOKORO_RELAY_TIMEOUT_MS: 12000,   // a paragraph the PC has not rendered yet, over two hops
+  STUDIO_RELAY_TIMEOUT_MS: 50000,   // Studio is slower: ~7 s for a long paragraph, ~25 s on its first line after a PC restart (12 s made it fall back to Edge, 2026-12-03)
   KOKORO_COLD_MS: 20000,            // how long to stay on Edge after the PC failed
   KOKORO_RELAY_MAX: 3,              // PC paragraphs asked of the server at once (each holds a server slot)
   KOKORO_BUSY_RETRIES: 3,           // a busy server (503/429) is asked again this many times before Edge
@@ -94,6 +95,7 @@ const TTSEngine = {
   // plus some slack, because iOS can leave speechSynthesis.speaking true with nothing coming out.
   LINE_STALL_MS: 75000,
   DEVICE_LINE_SLACK_MS: 10000,
+  PARA_GAP_SECONDS: 0.5,             // pause after each paragraph at 1x; the speed setting divides it (PC voices bake it into the audio)
   DEVICE_SPEAK_AFTER_CANCEL_MS: 150, // iOS drops an utterance spoken in the same moment as cancel()
   _lineIndex: -1,
   _lineStallMs: 0,
@@ -1973,10 +1975,12 @@ const TTSEngine = {
       if (engine === 'kokoro') {
         const userId = (window.SyncService && window.SyncService.currentUserId)
           || (typeof Storage !== 'undefined' && Storage.getUserId && Storage.getUserId()) || '';
+        const kvoiceId = this.kokoroVoiceFor(voiceId || this.selectedVoice);
+        const relayTimeoutMs = String(kvoiceId).startsWith('vs_') ? this.STUDIO_RELAY_TIMEOUT_MS : this.KOKORO_RELAY_TIMEOUT_MS;
         const rUrl = `/api/tts/speak?engine=kokoro&user_id=${encodeURIComponent(userId)}`
           + `&text=${encodeURIComponent(cleanSpeechText)}`
           + `&voice=${encodeURIComponent(voiceId)}`
-          + `&kvoice=${encodeURIComponent(this.kokoroVoiceFor(voiceId || this.selectedVoice))}`
+          + `&kvoice=${encodeURIComponent(kvoiceId)}`
           + `&rate=${encodeURIComponent('+0%')}&pitch=${encodeURIComponent(this.getPitchParam(pVal))}`;
         // A busy server (503 "temporarily loaded", 429 rate limit) is not a missing PC: wait a moment and
         // ask again, and never start the 20 s Edge window for it. Treating it as "PC down" is what made
@@ -1988,7 +1992,7 @@ const TTSEngine = {
           while (this._relayActive >= this.KOKORO_RELAY_MAX) await new Promise(r => setTimeout(r, 50));
           this._relayActive++;
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), this.KOKORO_RELAY_TIMEOUT_MS);
+          const timer = setTimeout(() => controller.abort(), relayTimeoutMs);
           let res = null;
           try {
             res = await fetch(rUrl, { signal: controller.signal });
@@ -2036,7 +2040,7 @@ const TTSEngine = {
           return blobUrl;
         } catch (err) {
           const why = (err && err.name === 'AbortError')
-            ? 'relay timeout (' + Math.round(this.KOKORO_RELAY_TIMEOUT_MS / 1000) + 's)'
+            ? 'relay timeout (' + Math.round(relayTimeoutMs / 1000) + 's)'
             : ((err && err.message) || 'error');
           if (err && err.busy) {
             // Still busy after the retries: this one paragraph uses Edge, but the PC stays the voice.
@@ -2320,9 +2324,15 @@ const TTSEngine = {
     };
 
     utterance.onend = () => {
-      if (this.playbackSessionId === sessionId && this.isPlaying && !this.isPaused) {
-        this.speakParagraph(index + 1);
-      }
+      if (this.playbackSessionId !== sessionId || !this.isPlaying || this.isPaused) return;
+      // The same paragraph pause the PC voices bake into their audio, shortened by the speed setting.
+      // Only while the screen is on: a locked iPhone can hold timers, and a held timer would stop
+      // the next line. In the background the next line starts at once, as before.
+      const gapMs = document.visibilityState === 'visible' ? Math.round(this.PARA_GAP_SECONDS * 1000 / (this.rate || 1)) : 0;
+      const next = () => {
+        if (this.playbackSessionId === sessionId && this.isPlaying && !this.isPaused) this.speakParagraph(index + 1);
+      };
+      if (gapMs > 0) setTimeout(next, gapMs); else next();
     };
 
     utterance.onerror = (e) => {
@@ -3602,11 +3612,6 @@ const TTSEngine = {
     const quickTtsText = document.getElementById('quickSheetTTSText');
     if (quickTtsText) quickTtsText.textContent = isPlayingState ? 'Pause' : 'Read Aloud';
 
-    // Toggle narration speed row in quick sheet (only visible when narration is active)
-    const qsSpeedRow = document.getElementById('quickSheetSpeedRow');
-    if (qsSpeedRow) {
-      qsSpeedRow.style.display = (this.isPlaying || this.isPaused) ? 'flex' : 'none';
-    }
 
     // Rate Label
     const rateLabel = document.getElementById('ttsRateLabel');

@@ -996,12 +996,9 @@ const App = {
 
     this.updateAutoScrollUI();
 
-    // Show narration speed only when narration is active (playing or paused)
-    const isAudioActive = typeof TTSEngine !== 'undefined' && (TTSEngine.isPlaying || TTSEngine.isPaused);
+    // Narration speed is always shown: it is set before listening as often as during.
     const qsSpeedRow = document.getElementById('quickSheetSpeedRow');
-    if (qsSpeedRow) {
-      qsSpeedRow.style.display = isAudioActive ? 'flex' : 'none';
-    }
+    if (qsSpeedRow) qsSpeedRow.style.display = 'flex';
 
     // Synchronize Bionic Reading state in quick sheet
     const isBionic = !!(window.ReaderSettings && window.ReaderSettings.bionic_reading);
@@ -1023,7 +1020,8 @@ const App = {
     }
     const qsBionicSliderRow = document.getElementById('quickBionicSliderRow');
     if (qsBionicSliderRow) {
-      qsBionicSliderRow.style.opacity = isBionic ? '1' : '0.65';
+      // The size only matters while Bionic Reading is on; hidden otherwise.
+      qsBionicSliderRow.style.display = isBionic ? '' : 'none';
     }
 
     // Update speed slider and chips in quick sheet

@@ -942,7 +942,9 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 info = kokoro_get(wanted_by)
                 if info:
                     kvoice = query.get("kvoice", [voice])[0]
-                    audio_data = fetch_kokoro_audio(info, text, kvoice)
+                    # Studio renders slower than Kokoro (and ~25 s for its first line after a restart).
+                    audio_data = fetch_kokoro_audio(info, text, kvoice,
+                                                    timeout=45 if kvoice.startswith("vs_") else 20)
                     if audio_data:
                         engine_used = "kokoro"
                     elif kvoice.startswith("vs_"):

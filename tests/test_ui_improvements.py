@@ -175,25 +175,30 @@ class TestUIImprovements(unittest.TestCase):
         self.assertEqual(bionic_word("extraordinary"), "<b>extrao</b>rdinary")
 
     def test_narration_speed_row_visibility(self):
-        """Verify Narration Speed row is hidden by default and only shown when active."""
+        """Narration Speed is always shown in the quick sheet (Rocco sets it before listening, 2026-12-03)."""
         index_path = os.path.join(server.PUBLIC_DIR, "index.html")
         with open(index_path, "r", encoding="utf-8") as f:
             html = f.read()
 
-        self.assertIn('id="quickSheetSpeedRow" style="display: none;"', html)
+        self.assertIn('id="quickSheetSpeedRow">', html)
+        self.assertNotIn('id="quickSheetSpeedRow" style="display: none;"', html)
+        # The quick sheet carries no debug line; it stays in Settings and the audiobook screen.
+        qs = html[html.index('id="mobileQuickSheet"'):html.index('id="drawerBackdrop"')]
+        self.assertNotIn("data-engine-report", qs)
+        self.assertNotIn("Text Mode", qs)
 
         app_js_path = os.path.join(server.PUBLIC_DIR, "js", "app.js")
         with open(app_js_path, "r", encoding="utf-8") as f:
             app_js = f.read()
 
         self.assertIn("quickSheetSpeedRow", app_js)
-        self.assertIn("isAudioActive", app_js)
+        self.assertNotIn("isAudioActive ? 'flex' : 'none'", app_js)
 
         tts_js_path = os.path.join(server.PUBLIC_DIR, "js", "tts.js")
         with open(tts_js_path, "r", encoding="utf-8") as f:
             tts_js = f.read()
 
-        self.assertIn("quickSheetSpeedRow", tts_js)
+        self.assertNotIn("(this.isPlaying || this.isPaused) ? 'flex' : 'none'", tts_js)
 
     def test_cover_upload_resilience_and_storage_methods(self):
         """Verify cover persistence with novel insert fallback and storage methods."""

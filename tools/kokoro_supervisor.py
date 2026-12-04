@@ -433,7 +433,68 @@ class Supervisor:
             self.tunnel_proc = None
             self.tunnel_url = ""
 
+    # --- self-heal after the graphics card fails ---------------------------
+    # 2026-12-03: the card ran out of memory (0 bytes free), and after that both voice servers stayed
+    # broken until restarted: Kokoro answered every render with CUBLAS_STATUS_NOT_INITIALIZED and
+    # VoiceStudio answered 503 "CUDA out of memory" even after the memory came back. Kokoro now moves
+    # itself to the processor and says gpu_lost; Studio's failures are counted in Kokoro's /health.
+    # Here each one gets restarted onto the card, at most once every HEAL_EVERY seconds each.
+    HEAL_EVERY = 600
+
+    @staticmethod
+    def _kill_tree(pid):
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=20)
+            else:
+                os.kill(int(pid), 15)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _pid_on_port(port):
+        try:
+            out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=20,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        except Exception:  # noqa: BLE001
+            return None
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[1].endswith(":%d" % port) and parts[3] == "LISTENING":
+                return parts[4]
+        return None
+
+    def heal(self):
+        health = self.server_health()
+        if not health:
+            return
+        now = time.time()
+        if health.get("gpu_lost") and now - getattr(self, "_healed_kokoro", 0) > self.HEAL_EVERY:
+            self._healed_kokoro = now
+            log(self.dir, "kokoro lost the graphics card; restarting it (pid %s)" % health.get("pid"))
+            if health.get("pid") and self._kill_tree(health["pid"]):
+                self.server_proc = None
+        fails = int(health.get("studio_fails") or 0)
+        recent = now - float(health.get("studio_last_fail") or 0) < 180
+        if fails >= 3 and recent and now - getattr(self, "_healed_vs", 0) > self.HEAL_EVERY:
+            self._healed_vs = now
+            pid = self._pid_on_port(3900)
+            log(self.dir, "Studio failed %d times in a row (%s); restarting VoiceStudio (pid %s)"
+                % (fails, (health.get("studio_last_error") or "")[:120], pid))
+            proc = getattr(self, "vs_proc", None)
+            if proc and proc.poll() is None:
+                self._kill_tree(proc.pid)
+            if pid:
+                self._kill_tree(pid)
+            self.vs_proc = None
+
     def tick(self):
+        try:
+            self.heal()
+        except Exception as exc:  # noqa: BLE001
+            log(self.dir, "heal failed: %s: %s" % (type(exc).__name__, exc))
         self.ensure_server()
         self.ensure_voicestudio()
         self.check_tunnel()

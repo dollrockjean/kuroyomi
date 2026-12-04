@@ -1365,7 +1365,7 @@ const Reader = {
     }
     const sliderRow = document.getElementById('quickBionicSliderRow');
     if (sliderRow) {
-      sliderRow.style.opacity = isBionic ? '1' : '0.65';
+      sliderRow.style.display = isBionic ? '' : 'none';
     }
     this.applyBionicSettings();
 

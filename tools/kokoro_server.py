@@ -102,6 +102,25 @@ except ValueError:
     pass
 
 
+GPU_ERROR_RE = re.compile(r"CUDA|CUBLAS|cudnn|out of memory|GPU", re.I)
+# Studio health for /health: the supervisor restarts VoiceStudio when it keeps failing (its CUDA state
+# can stay broken after the card ran out of memory, answering 503 to everything until restarted).
+VS_STATE = {"fails": 0, "last_fail": 0.0, "last_ok": 0.0, "last_error": ""}
+
+
+# The PC can be reached on a fixed address through its named Cloudflare tunnel, as
+# https://hive.roccodoll.com/byob-kokoro/... (2026-12-03). Free quick tunnels get a new address on
+# every restart and Cloudflare refuses new ones for a while when asked too often (429), which left the
+# phone with no PC voice. The tunnel passes the path through, so drop the prefix here.
+PATH_PREFIX = "/byob-kokoro"
+
+
+def strip_prefix(path):
+    if path == PATH_PREFIX or path.startswith(PATH_PREFIX + "/"):
+        return path[len(PATH_PREFIX):] or "/"
+    return path
+
+
 def vs_key():
     key = (os.environ.get("OMNIVOICE_API_KEY") or "").strip()
     if key:
@@ -123,8 +142,16 @@ def vs_pcm(text, voice):
                        "response_format": "wav", **VS_PARAMS}).encode("utf-8")
     req = urllib.request.Request(VS_URL + "/v1/audio/speech", data=body, headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + vs_key()})
-    with urllib.request.urlopen(req, timeout=VS_TIMEOUT) as r:
-        raw = r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=VS_TIMEOUT) as r:
+            raw = r.read()
+    except Exception as exc:  # noqa: BLE001
+        VS_STATE["fails"] += 1
+        VS_STATE["last_fail"] = time.time()
+        VS_STATE["last_error"] = ("%s: %s" % (type(exc).__name__, exc))[:200]
+        raise
+    VS_STATE["fails"] = 0
+    VS_STATE["last_ok"] = time.time()
     with wave.open(io.BytesIO(raw)) as w:
         sr, ch, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
         frames = w.readframes(w.getnframes())
@@ -216,6 +243,7 @@ class Engine:
         self.renders = 0
         self.audio_seconds = 0.0
         self.compute_seconds = 0.0
+        self.gpu_lost = 0.0
         self._load(prefer_gpu)
 
     def _load(self, prefer_gpu):
@@ -253,13 +281,7 @@ class Engine:
         if session is not None:
             self.kokoro = Kokoro.from_session(session, voices)
         else:
-            opts = onnxruntime.SessionOptions()
-            opts.log_severity_level = 3
-            opts.intra_op_num_threads = min(16, os.cpu_count() or 8)
-            session = onnxruntime.InferenceSession(
-                model, sess_options=opts, providers=["CPUExecutionProvider"])
-            self.kokoro = Kokoro.from_session(session, voices)
-            self.device = "cpu"
+            self._load_cpu()
         self.load_seconds = time.time() - t0
         log("model loaded on %s in %.2fs" % (self.device, self.load_seconds))
         # First call compiles kernels; do it now so the first real paragraph is not the slow one.
@@ -274,12 +296,38 @@ class Engine:
         self.audio_seconds = 0.0
         self.compute_seconds = 0.0
 
+    def _load_cpu(self):
+        import onnxruntime
+        from kokoro_onnx import Kokoro
+        opts = onnxruntime.SessionOptions()
+        opts.log_severity_level = 3
+        opts.intra_op_num_threads = min(16, os.cpu_count() or 8)
+        session = onnxruntime.InferenceSession(
+            os.path.join(self.models_dir, "kokoro-v1.0.onnx"), sess_options=opts,
+            providers=["CPUExecutionProvider"])
+        self.kokoro = Kokoro.from_session(session, os.path.join(self.models_dir, "voices-v1.0.bin"))
+        self.device = "cpu"
+
     def pcm(self, text, voice):
-        """int16 mono samples for one piece of text."""
+        """int16 mono samples for one piece of text.
+
+        If the graphics card fails mid-run (a game took all its memory, or the driver reset: seen
+        2026-12-03 as CUDA failure 999, then CUBLAS_STATUS_NOT_INITIALIZED on every render, forever),
+        the CUDA session never recovers inside this process. So switch to the processor at once and
+        keep talking, and mark gpu_lost so the supervisor restarts this server onto the card later."""
         import numpy as np
         with self.lock:
             t0 = time.time()
-            samples, sr = self.kokoro.create(text, voice=voice, speed=1.0, lang="en-us")
+            try:
+                samples, sr = self.kokoro.create(text, voice=voice, speed=1.0, lang="en-us")
+            except Exception as exc:  # noqa: BLE001
+                if self.device != "cuda" or not GPU_ERROR_RE.search(str(exc)):
+                    raise
+                log("graphics card failed (%s); switching to the processor" % str(exc)[:160])
+                self.gpu_lost = time.time()
+                self._load_cpu()
+                t0 = time.time()
+                samples, sr = self.kokoro.create(text, voice=voice, speed=1.0, lang="en-us")
             dt = time.time() - t0
         self.sample_rate = sr
         arr = np.asarray(samples, dtype="float32")
@@ -295,6 +343,33 @@ class Engine:
         if self.compute_seconds <= 0:
             return 0.0
         return round(self.audio_seconds / self.compute_seconds, 1)
+
+
+# The pause after each paragraph, at 1x. Kokoro and Studio clips start and end with uneven silence
+# (0.1-0.5 s), so a paragraph break was sometimes a gasp and sometimes a long wait. Each paragraph
+# is trimmed to a near-clean start and gets exactly this much silence at its end: a steady pause,
+# about what Edge leaves between paragraphs. It is part of the audio, so the app's speed setting
+# (playbackRate) shortens it by the same multiplier as the speech: 2x = 0.25 s (2026-12-03).
+PARA_GAP_SECONDS = 0.5
+LEAD_KEEP_SECONDS = 0.03
+SILENCE_LEVEL = 330  # int16 amplitude, about -40 dB
+
+
+def shape_paragraph(chunks, sr):
+    import numpy as np
+    arrs = [np.asarray(c, dtype="int16") for c in chunks if len(c)]
+    if not arrs:
+        return chunks
+    first, last = arrs[0], arrs[-1]
+    loud = np.nonzero(np.abs(first.astype("int32")) > SILENCE_LEVEL)[0]
+    if loud.size:
+        arrs[0] = first[max(0, int(loud[0]) - int(LEAD_KEEP_SECONDS * sr)):]
+        last = arrs[-1]
+    loud = np.nonzero(np.abs(last.astype("int32")) > SILENCE_LEVEL)[0]
+    if loud.size:
+        arrs[-1] = last[:int(loud[-1]) + 1 + int(0.04 * sr)]
+    arrs.append(np.zeros(int(PARA_GAP_SECONDS * sr), dtype="int16"))
+    return arrs
 
 
 def encode_mp3(pcm_chunks, sample_rate):
@@ -325,8 +400,9 @@ class Cache:
 
     def key(self, text, voice):
         extra = json.dumps(VS_PARAMS, sort_keys=True) if voice.startswith("vs_") else ""
-        return hashlib.sha256(("%s|%s|%d|%s|%s|%s" % (voice, text, MP3_BITRATE, pronounce.VERSION,
-                                                     pronounce.user_version(), extra)).encode("utf-8")).hexdigest()
+        return hashlib.sha256(("%s|%s|%d|%s|%s|%s|g%s" % (voice, text, MP3_BITRATE, pronounce.VERSION,
+                                                        pronounce.user_version(), extra,
+                                                        PARA_GAP_SECONDS)).encode("utf-8")).hexdigest()
 
     def path(self, key):
         return os.path.join(self.dir, key[:2], key + ".mp3")
@@ -437,7 +513,7 @@ class Renderer:
                 else:
                     pcm, sr = self.engine.pcm(piece, voice)
                 chunks.append(pcm)
-            data = encode_mp3(chunks, sr)
+            data = encode_mp3(shape_paragraph(chunks, sr), sr)
             self.cache.put(key, data)
             return data, False
         finally:
@@ -574,7 +650,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        path = strip_prefix(parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
 
         if path not in ("/health", "/", "/voices", "/tts"):
@@ -606,6 +682,11 @@ class Handler(BaseHTTPRequestHandler):
                 "refused_no_key": Handler.refused,
                 "refused_too_many": self.limiter.rejected,
                 "bound_to": HOST,
+                "pid": os.getpid(),
+                "gpu_lost": bool(self.engine.gpu_lost),
+                "studio_fails": VS_STATE["fails"],
+                "studio_last_fail": VS_STATE["last_fail"],
+                "studio_last_error": VS_STATE["last_error"],
             })
             return
 
@@ -683,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        path = strip_prefix(parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
         try:
             length = max(0, int(self.headers.get("Content-Length", 0)))
@@ -716,6 +797,21 @@ class Handler(BaseHTTPRequestHandler):
                         "device": self.engine.device})
 
 
+def warm_studio(tries=20, wait=30):
+    """Studio (VoiceStudio) loads its model on the first request, about 25 s, and the app used to give
+    up on that first line. Ask it for one short line in the background as soon as it is up."""
+    if not vs_key():
+        return
+    for _ in range(tries):
+        try:
+            vs_pcm("Ready.", "vs_default")
+            log("Studio warmed up")
+            return
+        except Exception:  # noqa: BLE001 - not up yet, or still loading
+            VS_STATE["fails"] = 0  # a backend still starting is not a broken one: no restart for it
+            time.sleep(wait)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=int(os.environ.get("KOKORO_PORT", DEFAULT_PORT)))
@@ -743,6 +839,7 @@ def main():
 
     # Always the loopback address, never a choice: the Cloudflare tunnel runs on this PC and is the
     # only thing meant to reach the model, so nothing on the home network can find it either.
+    threading.Thread(target=warm_studio, daemon=True).start()
     httpd = ThreadingHTTPServer((HOST, args.port), Handler)
     httpd.daemon_threads = True
     if not args.token:
