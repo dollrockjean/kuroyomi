@@ -37,7 +37,7 @@ class NarrationTextTest(unittest.TestCase):
             self.assertFalse(out.startswith(","), f"leading comma in {out!r}")
 
     def test_interjections_are_respelled_in_server_and_app(self):
-        self.assertEqual(self.n('"Huh?" Hmm. Uh-huh!'), '"Hah?" Hum. Uh hah!')
+        self.assertEqual(self.n('"Huh?" Hmm. Uh-huh!'), 'Hah? Hum. Uh hah!')
         js = open(JS, encoding="utf-8").read()
         self.assertIn("respellInterjections(clean)", js)
         self.assertIn("[/huh+/i, 'hah']", js)
@@ -47,8 +47,20 @@ class NarrationTextTest(unittest.TestCase):
         self.assertEqual(self.n("…"), "")
 
     def test_ordinary_prose_is_untouched(self):
-        txt = "Kael drew his sword, looked at Varyn, and spoke: \"It ends here.\""
+        txt = "Kael drew his sword, looked at Varyn, and spoke: It ends here."
         self.assertEqual(self.n(txt), txt)
+
+    def test_quote_marks_are_dropped_but_apostrophes_stay(self):
+        # Quotes tripped every voice (2026-12-05): Studio garbled them, a line of only quotes froze
+        # the reader, a quoted word got dead air. The words are read the same without them.
+        self.assertEqual(self.n('He called it “magic” and left.'), 'He called it magic and left.')
+        self.assertEqual(self.n('‘Magic?’'), 'Magic?')
+        self.assertEqual(self.n('"Run!" "Where?"'), 'Run! Where?')
+        self.assertEqual(self.n("Don’t say ‘never,’ he said. Don't."),
+                         "Don’t say never, he said. Don't.")
+        self.assertEqual(self.n('“?!”'), '?!')
+        js = open(JS, encoding="utf-8").read()
+        self.assertIn(r'["\u201C\u201D\u201E\u201F\u2033\u2036\uFF02]', js)
 
     def test_real_sentences_keep_their_words(self):
         out = self.n("Mr. Smith left at 10 a.m... and never came back.")

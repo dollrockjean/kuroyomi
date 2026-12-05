@@ -195,6 +195,13 @@ const TTSEngine = {
     clean = clean.replace(/::+/g, ': ');
     clean = clean.replace(/[\[【《〔「『{](.*?)[\]】》〕」』}]/g, ' $1 ');
     clean = clean.replace(/\((\d+)\s*\/\s*(\d+)\)/g, '($1 of $2)');
+    // Quote marks are never spoken, and they are what tripped the voices: Studio made a garbled noise
+    // on them, a line that was only quotes and punctuation came back with no audio and froze the
+    // reader, and a one-word quoted line got padded with dead air (2026-12-05). The words are read the
+    // same without them, so they are dropped before any voice sees the line. An apostrophe inside a
+    // word (don't, don’t) stays.
+    clean = clean.replace(/["\u201C\u201D\u201E\u201F\u2033\u2036\uFF02]/g, ' ');
+    clean = clean.replace(/(?<![\p{L}\p{N}])['\u2018\u2019\u201A\u201B\u2032]|['\u2018\u2019\u201A\u201B\u2032](?![\p{L}\p{N}])/gu, ' ');
     // Interjections the voices spell out or mangle ("huh" as H-U-H): respell them to say naturally.
     clean = this.respellInterjections(clean);
     // Ellipses become one short breath pause. A comma or a run of dots left standing between
@@ -203,8 +210,8 @@ const TTSEngine = {
     // How long the pause is depends on what follows: at the end of a line it is a full stop, before
     // a new sentence a full stop, and a voice trailing off mid-sentence gets a dash, which every
     // voice reads as a longer hold than a comma (2026-11-25: a comma was too quick to be heard).
-    clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)(?=[\s"'”’)]*$)/g, '$1.');
-    clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)\s*(?=["'“‘]?[A-Z])/g, '$1. ');
+    clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)(?=[\s"'\u201D\u2019)]*$)/g, '$1.');
+    clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)\s*(?=["'\u201C\u2018]?[A-Z])/g, '$1. ');
     clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)\s*/g, '$1 — ');
     clean = clean.replace(/\s*(?:\.{3,}|…+)\s*/g, ' ');
     clean = clean.replace(/[\u2013\u2014]+|--+/g, ' — ');

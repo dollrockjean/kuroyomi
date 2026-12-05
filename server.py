@@ -82,6 +82,11 @@ def normalize_text_for_narration(text: str) -> str:
     clean = re.sub(r"[\[【《〔「『{](.*?)[\]】》〕」』}]", r" \1 ", clean)
     # 7. Convert rank ratios like (15/15) or (5/5) into natural '15 of 15'
     clean = re.sub(r"\((\d+)\s*/\s*(\d+)\)", r"(\1 of \2)", clean)
+    # 7a. Quote marks are never spoken and are what tripped the voices (garbled Studio audio, empty
+    # Edge audio on a line of only quotes, a frozen reader). Same rule as the app: apostrophes inside
+    # words stay (2026-12-05).
+    clean = re.sub(r"[\"\u201C\u201D\u201E\u201F\u2033\u2036\uFF02]", " ", clean)
+    clean = re.sub(r"(?<![^\W_])['\u2018\u2019\u201A\u201B\u2032]|['\u2018\u2019\u201A\u201B\u2032](?![^\W_])", " ", clean)
     # 7b. Interjections the voices spell out ("huh" as H-U-H): same respellings as the app and Kokoro.
     try:
         from tools import pronounce as _pron
@@ -415,6 +420,41 @@ def english_only_voice(voice):
 print(f"[TTS] English-only narration: {'on' if FORCE_ENGLISH_NARRATION else 'off'}")
 
 
+EDGE_TAIL_KEEP_SECONDS = 0.3  # breath kept after the last word (Edge's own tail on a long line)
+_MP3_BITRATES = {1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+                 2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]}
+_MP3_RATES = {3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000]}
+
+
+def trim_edge_tail(data, speech_end_seconds):
+    """Drops the whole MP3 frames that lie past the last spoken word plus a short breath.
+    Only trailing frames go, and later frames never feed earlier ones, so nothing is re-encoded and
+    nothing before the cut changes. Returns the input untouched whenever it cannot be sure."""
+    if not data or speech_end_seconds <= 0:
+        return data
+    keep_until = speech_end_seconds + EDGE_TAIL_KEEP_SECONDS
+    i, t, n = 0, 0.0, len(data)
+    if data[:3] == b"ID3" and n > 10:
+        i = 10 + ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F))
+    while i + 4 <= n:
+        h = data[i:i + 4]
+        if h[0] != 0xFF or (h[1] & 0xE0) != 0xE0:
+            return data
+        ver, layer = (h[1] >> 3) & 3, (h[1] >> 1) & 3
+        bri, sri, pad = h[2] >> 4, (h[2] >> 2) & 3, (h[2] >> 1) & 1
+        if ver == 1 or layer != 1 or bri in (0, 15) or sri == 3:
+            return data
+        rate = _MP3_RATES[ver][sri]
+        kbps = _MP3_BITRATES[1 if ver == 3 else 2][bri]
+        samples = 1152 if ver == 3 else 576
+        size = (144 if ver == 3 else 72) * kbps * 1000 // rate + pad
+        if t >= keep_until:
+            return data[:i] if i > 0 else data
+        t += samples / rate
+        i += size
+    return data
+
+
 def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz"):
     clean_text = normalize_text_for_narration(text)
     if not clean_text:
@@ -432,8 +472,9 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
     norm_rate = normalize_rate(rate)
     norm_pitch = normalize_pitch(pitch)
 
+    # "t2": clips with Edge's dead-air tail cut (2026-12-05); older cached clips are not reused.
     cache_key = hashlib.sha256(
-        f"{voice}_{norm_rate}_{norm_pitch}_{clean_text}".encode('utf-8')).hexdigest()
+        f"t2_{voice}_{norm_rate}_{norm_pitch}_{clean_text}".encode('utf-8')).hexdigest()
     cache_file = os.path.join(TTS_CACHE_DIR, f"{cache_key}.mp3")
     if os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:
         with open(cache_file, "rb") as f:
@@ -459,21 +500,36 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
         import edge_tts
 
         async def _synth_single(txt, v, r, p):
-            comm = edge_tts.Communicate(txt, v, rate=r, pitch=p)
+            comm = edge_tts.Communicate(txt, v, rate=r, pitch=p, boundary="WordBoundary")
             buf = io.BytesIO()
+            speech_end = 0
             async for chunk in comm.stream():
                 if chunk['type'] == 'audio':
                     buf.write(chunk['data'])
-            return buf.getvalue()
+                elif chunk['type'] == 'WordBoundary':
+                    speech_end = max(speech_end, chunk.get('offset', 0) + chunk.get('duration', 0))
+            # Edge pads a short line out to about 1.9 s, so a one-word reply ended in 1.3 s of
+            # silence and back-and-forth dialogue dragged (2026-12-05). Cut it to a natural breath.
+            return trim_edge_tail(buf.getvalue(), speech_end / 1e7)
+
+        async def _synth_part(txt, v, r, p):
+            # One bad sentence must not cost the whole paragraph: it is left out instead.
+            try:
+                return await _synth_single(txt, v, r, p)
+            except Exception as part_err:
+                print(f"[TTS] sentence skipped ({type(part_err).__name__}): {txt[:60]!r}")
+                return b""
 
         async def _run(v, r, p):
-            # For long prose paragraphs (>400 chars), split at sentence boundaries and synthesize concurrently
+            # For long prose paragraphs (>400 chars), split at sentence boundaries and synthesize concurrently.
+            # A piece with no letters or digits gets no audio from Edge, so it is never sent.
             if len(clean_text) > 400:
-                sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', clean_text) if s.strip()]
+                sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', clean_text)
+                             if re.search(r"[^\W_]", s)]
                 if len(sentences) >= 2:
-                    tasks = [_synth_single(s, v, r, p) for s in sentences]
-                    results = await asyncio.gather(*tasks)
-                    return b"".join(results)
+                    results = await asyncio.gather(*[_synth_part(s, v, r, p) for s in sentences])
+                    if all(results):
+                        return b"".join(results)
             return await _synth_single(clean_text, v, r, p)
 
         timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
