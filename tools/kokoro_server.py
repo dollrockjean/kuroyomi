@@ -39,6 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pronounce  # noqa: E402  words espeak says wrong (lead, read, close...)
+import speechclean  # noqa: E402  quote marks and ellipses, cleaned the same way as the app
 
 SERVER_VERSION = "kokoro-1.1"
 DEFAULT_PORT = 8766
@@ -183,7 +184,34 @@ def vs_pcm(text, voice):
         raise ValueError("empty audio")
     return arr, sr
 
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])[\"'”’)\]]*\s+")
+# A sentence ends at . ! ? or an ellipsis, plus any closing bracket or quote that belongs to it, and is
+# followed by a space. The closers stay WITH their sentence (the old split ate them: "Yes." "No."
+# became Yes. and "No.), and a full stop after an abbreviation or an initial is not an end.
+_SENTENCE_END = re.compile(r"[.!?…]+[\"'”’)\]]*(?=\s)")
+_ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "mt", "vs", "etc", "no", "fig",
+                  "gen", "col", "capt", "lt", "sgt", "rev", "hon", "inc", "ltd", "co", "approx",
+                  "a.m", "p.m", "e.g", "i.e", "u.s", "u.k"}
+
+
+def _is_abbreviation_end(text, end):
+    """True when the full stop that ends text[:end] belongs to Mr. / Dr. / an initial like J."""
+    m = re.search(r"([A-Za-z.]+)\.$", text[:end])
+    if not m:
+        return False
+    word = m.group(1)
+    return word.lower() in _ABBREVIATIONS or (len(word) == 1 and word.isupper())
+
+
+def _sentences(text):
+    out, start = [], 0
+    for m in _SENTENCE_END.finditer(text):
+        if m.group(0).endswith(".") and not m.group(0).endswith("..") and _is_abbreviation_end(text, m.end()):
+            continue
+        out.append(text[start:m.end()])
+        start = m.end()
+    if start < len(text):
+        out.append(text[start:])
+    return [x.strip() for x in out if x.strip()]
 
 
 def log(msg):
@@ -217,12 +245,23 @@ def add_cuda_dlls_to_path():
 
 def split_sentences(text, max_chars=420):
     """Break a paragraph into speakable pieces. Rendering piece by piece lets the first audio leave
-    the PC sooner, and keeps any single model call short."""
+    the PC sooner, and keeps any single model call short. Every piece has at least one letter or
+    digit (a piece of only punctuation makes Studio mumble and gives Kokoro nothing to say, so it
+    joins its neighbour), and no piece is ever empty. Text with nothing to say gives no pieces."""
+    pieces = []
+    for piece in _sentences(text):
+        if not speechclean.has_speech(piece) and pieces:
+            pieces[-1] = pieces[-1] + " " + piece       # stray punctuation rides on the sentence before
+        elif not speechclean.has_speech(piece):
+            pieces.append(piece)                         # nothing before it: joins the next one below
+        elif pieces and not speechclean.has_speech(pieces[-1]):
+            pieces[-1] = pieces[-1] + " " + piece
+        else:
+            pieces.append(piece)
+    if len(pieces) == 1 and not speechclean.has_speech(pieces[0]):
+        return []
     parts, buf = [], ""
-    for piece in _SENTENCE_SPLIT.split(text):
-        piece = piece.strip()
-        if not piece:
-            continue
+    for piece in pieces:
         if buf and len(buf) + 1 + len(piece) > max_chars:
             parts.append(buf)
             buf = piece
@@ -239,11 +278,13 @@ def split_sentences(text, max_chars=420):
                 cut = p.rfind(" ", 0, max_chars * 2)
             if cut < max_chars // 2:
                 cut = max_chars * 2
-            out.append(p[:cut].strip())
+            head = p[:cut].strip()
+            if speechclean.has_speech(head):
+                out.append(head)
             p = p[cut:].strip()
-        if p:
+        if p and speechclean.has_speech(p):
             out.append(p)
-    return out or [text]
+    return out
 
 
 class Engine:
@@ -402,6 +443,12 @@ def encode_mp3(pcm_chunks, sample_rate):
     return bytes(out)
 
 
+def silence_mp3(sample_rate, seconds=0.6):
+    """A short silent clip: the answer for a line that has nothing to say ("…", a lone quote mark)."""
+    import numpy as np
+    return encode_mp3([np.zeros(int(seconds * sample_rate), dtype="int16")], sample_rate)
+
+
 class Cache:
     """Finished MP3s on disk, keyed by voice plus text. A re-read costs nothing."""
 
@@ -498,7 +545,15 @@ class Renderer:
         self.prefetch_worker = None
 
     def render(self, text, voice):
-        """MP3 bytes for one paragraph. Shared work: two requests for the same text render once."""
+        """MP3 bytes for one paragraph. Shared work: two requests for the same text render once.
+
+        The text is cleaned first (quote marks gone, ellipses as pauses, same rule as the app) so an
+        old page that still sends "...Okay." gets the same audio as a new one. A line with nothing to
+        say (only dots, quotes or dashes) is answered with a short silence, never an error: an error
+        here made the app give up on the PC voice for the whole book (2026-12-08)."""
+        text = speechclean.for_voice(text)
+        if not speechclean.has_speech(text):
+            return silence_mp3(self.engine.sample_rate), False
         key = self.cache.key(text, voice)
         hit = self.cache.get(key)
         if hit:
@@ -529,6 +584,8 @@ class Renderer:
                 else:
                     pcm, sr = self.engine.pcm(piece, voice)
                 chunks.append(pcm)
+            if not chunks:
+                return silence_mp3(sr), False
             data = encode_mp3(shape_paragraph(chunks, sr), sr)
             self.cache.put(key, data)
             return data, False
@@ -541,6 +598,9 @@ class Renderer:
         added = 0
         with self.prefetch_lock:
             for t in texts:
+                t = speechclean.for_voice(t)
+                if not speechclean.has_speech(t):
+                    continue
                 key = self.cache.key(t, voice)
                 if key in self.prefetch_seen or os.path.exists(self.cache.path(key)):
                     continue

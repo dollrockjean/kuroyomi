@@ -54,6 +54,15 @@ class ReadAloudStallTests(unittest.TestCase):
         self.assertEqual(r["afterTimeout"], 1)
         self.assertIn("After the stuck line.", r["fetched"])
 
+    def test_one_line_the_pc_cannot_read_does_not_move_the_book_to_the_cloud_voice(self):
+        r = run("bad-line-keeps-voice")
+        self.assertTrue(r["bad1"], "the bad line itself must still be read (by Edge)")
+        self.assertTrue(r["usableAfterOneBad"], "one bad line switched the whole book off the PC voice")
+        self.assertEqual(r["streakAfterOneBad"], 1)
+        self.assertEqual(r["activeAfterGood"], "kokoro")
+        self.assertEqual(r["streakAfterGood"], 0, "a good PC line must clear the failure count")
+        self.assertFalse(r["usableAfterThreeInARow"], "a run of failures should still mark the PC down")
+
     def test_a_play_that_never_starts_is_timed_out(self):
         r = run("play-hangs")
         self.assertEqual(r["afterTimeout"], 1)

@@ -66,6 +66,8 @@ const TTSEngine = {
   ENGINE_RETRY_MS: [2000, 4000, 8000, 15000, 30000],  // keep asking until the PC turns up
   KOKORO_RELAY_TIMEOUT_MS: 12000,   // a paragraph the PC has not rendered yet, over two hops
   STUDIO_RELAY_TIMEOUT_MS: 50000,   // Studio is slower: ~7 s for a long paragraph, ~25 s on its first line after a PC restart (12 s made it fall back to Edge, 2026-12-03)
+  PC_FAIL_STREAK_MAX: 3,            // PC lines in a row the server could not read before the book moves to Edge
+  _pcFailStreak: 0,
   KOKORO_COLD_MS: 20000,            // how long to stay on Edge after the PC failed
   KOKORO_RELAY_MAX: 3,              // PC paragraphs asked of the server at once (each holds a server slot)
   KOKORO_BUSY_RETRIES: 3,           // a busy server (503/429) is asked again this many times before Edge
@@ -173,6 +175,30 @@ const TTSEngine = {
     });
   },
 
+  // Same rules as strip_quotes / pause_marks in tools/speechclean.py: tests/test_narration_text.py
+  // runs both over one table of lines and fails if they ever disagree.
+  stripQuotes(text) {
+    let t = text.replace(/["“”„‟❝❞＂]/g, ' ');
+    // A single quote that opens a quotation (not a word's apostrophe, not 'em 'til 'cause ...)
+    let opened = 0;
+    t = t.replace(/(?<![\w'‘’])['‘](?!(?:em|til|till|cause|cos|bout|round|tis|twas|twere|kay|n|nuff)\b)(?=[a-z]|\.{2,}|…)/gi,
+      () => { opened++; return ' '; });
+    t = t.replace(/(?<=[.,!?…])['’](?=\s|$)/g, ' ');
+    if (opened) t = t.replace(/(?<=\w)['’](?=\s|$|[.,;:!?)])/g, ' ');
+    return t;
+  },
+
+  // An ellipsis becomes one pause: a full stop at the end of a line or before a new sentence, a dash
+  // when the voice trails off mid-sentence (a comma was too quick to be heard, 2026-11-25). An
+  // ellipsis with nothing before it is dropped: a lone comma or run of dots is read out loud.
+  pauseMarks(text) {
+    const E = '(?:\\.(?:[ \\t]*\\.){2,}|[\\u2026\\u22ef\\u2025])+';
+    let t = text.replace(new RegExp('(\\w)\\s*' + E + '(?=[\\s)]*$)', 'g'), '$1.');
+    t = t.replace(new RegExp('(\\w)\\s*' + E + '\\s*(?=[A-Z])', 'g'), '$1. ');
+    t = t.replace(new RegExp('(\\w)\\s*' + E + '\\s*', 'g'), '$1 — ');
+    return t.replace(new RegExp('\\s*' + E + '\\s*', 'g'), ' ');
+  },
+
   normalizeForSpeech(text) {
     if (!text) return '';
     // Unescape common HTML entities so &lt;&lt;Example&gt;&gt; becomes <<Example>>
@@ -195,19 +221,15 @@ const TTSEngine = {
     clean = clean.replace(/::+/g, ': ');
     clean = clean.replace(/[\[【《〔「『{](.*?)[\]】》〕」』}]/g, ' $1 ');
     clean = clean.replace(/\((\d+)\s*\/\s*(\d+)\)/g, '($1 of $2)');
+    // Quotation marks are never spoken and only confuse the voices: a line of just "...Okay." sent a
+    // bare quote mark to Studio and an empty line to Kokoro and Edge, which made the app drop the
+    // chosen voice for the cloud one (2026-12-08). They go first, before the ellipsis rule looks
+    // at what is next to the dots. Apostrophes inside words stay. Same rules as tools/speechclean.py.
+    clean = this.stripQuotes(clean);
     // Interjections the voices spell out or mangle ("huh" as H-U-H): respell them to say naturally.
     clean = this.respellInterjections(clean);
-    // Ellipses become one short breath pause. A comma or a run of dots left standing between
-    // spaces is read out loud as the word "comma" (or "dot dot dot"), so the pause is attached to
-    // the word before it, and an ellipsis with nothing before it is dropped.
-    // How long the pause is depends on what follows: at the end of a line it is a full stop, before
-    // a new sentence a full stop, and a voice trailing off mid-sentence gets a dash, which every
-    // voice reads as a longer hold than a comma (2026-11-25: a comma was too quick to be heard).
-    clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)(?=[\s"'”’)]*$)/g, '$1.');
-    clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)\s*(?=["'“‘]?[A-Z])/g, '$1. ');
-    clean = clean.replace(/(\w)\s*(?:\.{3,}|…+)\s*/g, '$1 — ');
-    clean = clean.replace(/\s*(?:\.{3,}|…+)\s*/g, ' ');
-    clean = clean.replace(/[\u2013\u2014]+|--+/g, ' — ');
+    clean = this.pauseMarks(clean);
+    clean = clean.replace(/[–—]+|--+/g, ' — ');
 
     // Remove any leftover decorative symbols & stray angle brackets so speech synthesis never drops bracketed words
     clean = clean.replace(/[<>«»‹›〈〉\[\]【】《》〔〕「」『』{}|*_~^]+/g, ' ');
@@ -2024,16 +2046,23 @@ const TTSEngine = {
           }
           const blob = await res.blob();
           if (!blob || blob.size < 200) throw new Error('PC voice via server sent nothing');
-          const actualEngine = (res.headers && res.headers.get && res.headers.get('X-BYoB-Engine') === 'kokoro')
-            ? 'kokoro' : 'edge';
-          const storeKey = actualEngine === 'kokoro'
+          const engineHeader = (res.headers && res.headers.get && res.headers.get('X-BYoB-Engine')) || '';
+          // 'kokoro-fallback': Studio rested or failed and Kokoro read this one line. Still the PC.
+          const actualEngine = (engineHeader === 'kokoro' || engineHeader === 'kokoro-fallback') ? 'kokoro' : 'edge';
+          const storeKey = engineHeader === 'kokoro'
             ? cacheKey : this.cacheKeyFor(text, voiceId, pVal, 'edge');
           const blobUrl = await storeBlob(blob, storeKey);
           this.engineActive = actualEngine;
-          if (actualEngine !== 'kokoro') {
+          if (actualEngine === 'kokoro') {
+            this._pcFailStreak = 0;
+            if (engineHeader === 'kokoro-fallback') this.logEvent('Studio was busy, Kokoro read this line');
+          } else {
             const fb = (res.headers && res.headers.get && res.headers.get('X-BYoB-Fallback')) || 'server returned Edge';
             this.lastFallbackReason = 'relay: ' + String(fb).slice(0, 50);
             this.logEvent(`PC voice fell back to Edge (${fb})`);
+            // One line the PC could not read is not the PC being gone: only a run of them is.
+            this._pcFailStreak = (this._pcFailStreak || 0) + 1;
+            if (this._pcFailStreak >= this.PC_FAIL_STREAK_MAX) this.markKokoroDown(fb);
           }
           this.pendingFetches.delete(cacheKey);
           this.updateEngineUI();
@@ -2045,8 +2074,16 @@ const TTSEngine = {
           if (err && err.busy) {
             // Still busy after the retries: this one paragraph uses Edge, but the PC stays the voice.
             this.logEvent(`server still busy (${why}), this paragraph uses Edge`);
-          } else {
+          } else if (relayErr || (err && err.name === 'AbortError')) {
+            // The server itself did not answer (offline, timed out): the PC voice is out of reach.
             this.markKokoroDown(why);
+          } else {
+            // The server answered with a failure for this one line (an odd line the voice choked on).
+            // That line uses Edge; the book stays on the chosen voice unless failures keep coming.
+            this._pcFailStreak = (this._pcFailStreak || 0) + 1;
+            this.lastFallbackReason = String(why).slice(0, 60);
+            this.logEvent(`PC voice failed on one line (${why}), that line uses Edge`);
+            if (this._pcFailStreak >= this.PC_FAIL_STREAK_MAX) this.markKokoroDown(why);
           }
           // fall through to Edge below, under Edge's own cache key
         }

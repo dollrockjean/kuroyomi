@@ -63,6 +63,9 @@ HTML_TAG_RE = re.compile(
     r"(?:\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>\"']+))*\s*/?>"
 )
 
+from tools import speechclean as _speechclean  # noqa: E402
+
+
 def normalize_text_for_narration(text: str) -> str:
     """Preprocesses web novel prose to ensure natural human cadence and eliminate robotic monotone."""
     if not text:
@@ -82,17 +85,20 @@ def normalize_text_for_narration(text: str) -> str:
     clean = re.sub(r"[\[【《〔「『{](.*?)[\]】》〕」』}]", r" \1 ", clean)
     # 7. Convert rank ratios like (15/15) or (5/5) into natural '15 of 15'
     clean = re.sub(r"\((\d+)\s*/\s*(\d+)\)", r"(\1 of \2)", clean)
+    # 7a. Quotation marks are never spoken and only confuse the voices (a line of just "...Okay."
+    # sent a bare quote mark to Studio and an empty line to Kokoro and Edge, 2026-12-08), so they go
+    # first, before the ellipsis rule looks at what is next to the dots. Apostrophes in words stay.
+    clean = _speechclean.strip_quotes(clean)
     # 7b. Interjections the voices spell out ("huh" as H-U-H): same respellings as the app and Kokoro.
     try:
         from tools import pronounce as _pron
         clean = _pron.respell_interjections(clean)
     except Exception:
         pass
-    # 8. Ellipses become one short breath pause. A comma or a run of dots left floating between
-    # spaces is spoken out loud as the word "comma" (or "dot dot dot"), so the pause is attached to
-    # the word before it, and an ellipsis with no word before it is dropped.
-    clean = re.sub(r"(\w)\s*(?:\.{3,}|…+)\s*", r"\1, ", clean)
-    clean = re.sub(r"\s*(?:\.{3,}|…+)\s*", " ", clean)
+    # 8. Ellipses become one pause: same rule as the app (tools/speechclean.py). A comma or a run of
+    # dots left floating is spoken out loud as "comma" or "dot dot dot", so the pause is attached to
+    # the word before it and an ellipsis with no word before it is dropped.
+    clean = _speechclean.pause_marks(clean)
     # 9. Convert em-dashes into spaced em-dashes for natural dialogue beats
     clean = re.sub(r"[\u2013\u2014]+|--+", " — ", clean)
     # 10. Remove leftover decorative symbols hugging words (*Herald*, |Herald|, ~Herald~, _Herald_, stray < >)
@@ -308,6 +314,35 @@ def fetch_kokoro_audio(info, text, voice, timeout=20):
     except Exception as exc:  # noqa: BLE001 - any failure means fall back to Edge
         print(f"[TTS] PC voice unreachable ({type(exc).__name__}): {exc}")
         return None
+
+
+def fetch_kokoro_audio_retry(info, text, voice, timeout=20):
+    """fetch_kokoro_audio, asked once more when the PC answered a failure quickly (a blip, or a line
+    it choked on): one bad answer must not send the paragraph to the cloud voice. A slow failure
+    (a timeout) is not asked again, the listener has already waited long enough."""
+    started = time.time()
+    data = fetch_kokoro_audio(info, text, voice, timeout=timeout)
+    if data is None and time.time() - started < PC_QUICK_FAIL_SECONDS:
+        time.sleep(0.4)
+        data = fetch_kokoro_audio(info, text, voice, timeout=timeout)
+    return data
+
+
+PC_QUICK_FAIL_SECONDS = 8
+
+
+def silence_wav(seconds=0.6, rate=16000):
+    """A short silent WAV: the answer for a line that has nothing to say ("…", a lone quote mark),
+    so a line like that is never an error and never a reason to drop the chosen voice."""
+    import io as _io
+    import wave as _wave
+    buf = _io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\x00\x00" * int(rate * seconds))
+    return buf.getvalue()
 
 
 def kokoro_prefetch(info, texts, voice, timeout=15):
@@ -932,6 +967,22 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"error": "text too long"}, status=413)
                 return
 
+            # A line with nothing to say once cleaned ("…", a lone quote mark) is answered with a
+            # short silence under the engine that was asked for: never an error, never a fallback.
+            if not _speechclean.has_speech(normalize_text_for_narration(text)):
+                conn.close()
+                quiet = silence_wav()
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(quiet)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Expose-Headers", "X-BYoB-Engine, X-BYoB-Fallback, Content-Range")
+                self.send_header("X-BYoB-Engine", "kokoro" if query.get("engine", [""])[0] == "kokoro" else "edge")
+                self.end_headers()
+                self.wfile.write(quiet)
+                return
+
             # engine=kokoro asks the PC first and quietly uses Edge if the PC does not answer, so a
             # paragraph never fails just because the PC went to sleep halfway through a chapter.
             audio_data = None
@@ -943,14 +994,14 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 if info:
                     kvoice = query.get("kvoice", [voice])[0]
                     # Studio renders slower than Kokoro (and ~25 s for its first line after a restart).
-                    audio_data = fetch_kokoro_audio(info, text, kvoice,
-                                                    timeout=45 if kvoice.startswith("vs_") else 20)
+                    audio_data = fetch_kokoro_audio_retry(info, text, kvoice,
+                                                          timeout=45 if kvoice.startswith("vs_") else 20)
                     if audio_data:
                         engine_used = "kokoro"
                     elif kvoice.startswith("vs_"):
                         # The new voice (VoiceStudio) is down but the PC may be up: use Kokoro for
                         # this paragraph. Labelled so the app does not store it under the new voice's key.
-                        audio_data = fetch_kokoro_audio(info, text, "am_michael")
+                        audio_data = fetch_kokoro_audio_retry(info, text, "am_michael")
                         if audio_data:
                             engine_used = "kokoro-fallback"
                 if engine_used == "kokoro-fallback":

@@ -8,6 +8,7 @@
 //   fetch-hangs         the server never answers for one line
 //   play-hangs          play() never settles and the element never moves
 //   long-line-plays     audio that is really moving must never be cut off by the line timeout
+//   bad-line-keeps-voice  the PC voice cannot read one line: only that line uses Edge, the book stays on the PC voice
 //   device-ios          the phone's voice: late voice list, tap unlock, cancel-then-speak, not-allowed
 'use strict';
 const fs = require('fs');
@@ -32,6 +33,13 @@ function fakeFetch(url, opts) {
     });
   }
   const bytes = new Uint8Array(400).fill(7);
+  if (scenario === 'bad-line-keeps-voice') {
+    const viaPc = u.searchParams.get('engine') === 'kokoro';
+    if (viaPc && /Bad/.test(text)) {
+      return Promise.resolve({ ok: false, status: 500, headers: { get: () => null }, blob: async () => new Blob([]) });
+    }
+    return Promise.resolve({ ok: true, status: 200, headers: { get: (h) => (h === 'X-BYoB-Engine' ? (viaPc ? 'kokoro' : 'edge') : null) }, blob: async () => new Blob([bytes]) });
+  }
   return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'edge' }, blob: async () => new Blob([bytes]) });
 }
 
@@ -97,6 +105,7 @@ const paragraphs = {
   'play-hangs': ['Stuck line here.', 'After the stuck line.'],
   'long-line-plays': ['A long line that really is playing.', 'The next line.'],
   'device-ios': ['Phone voice line one.', 'Phone voice line two.'],
+  'bad-line-keeps-voice': ['Placeholder line.'],
 }[scenario];
 const els = paragraphs.map((t) => ({
   innerText: t, textContent: t,
@@ -200,6 +209,20 @@ async function tick(n, ms) {
     await tick(15, 100);
     out.index = T.currentIndex;
     out.events = events.filter((e) => /timed out/.test(e));
+  } else if (scenario === 'bad-line-keeps-voice') {
+    T.engineMode = 'kokoro';
+    T.kokoro = { device: 'cpu', deviceName: 'test', rtf: 10 };
+    const fetchLine = async (t) => { try { return !!(await T.getAudioBlobUrl(t, 'en-US-BrianNeural', '+0%', undefined, 0)); } catch (e) { return 'threw: ' + e.message; } };
+    out.good1 = await fetchLine('First good line.');
+    out.bad1 = await fetchLine('Bad line one.');
+    out.usableAfterOneBad = T.kokoroUsable();
+    out.streakAfterOneBad = T._pcFailStreak;
+    out.good2 = await fetchLine('Second good line.');
+    out.activeAfterGood = T.engineActive;
+    out.streakAfterGood = T._pcFailStreak;
+    for (const t of ['Bad line two.', 'Bad line three.', 'Bad line four.']) await fetchLine(t);
+    out.usableAfterThreeInARow = T.kokoroUsable();
+    out.events = events.filter((e) => /PC voice/.test(e));
   } else if (scenario === 'device-ios') {
     // 1. Voices arrive late, through voiceschanged
     T.init(noop);
