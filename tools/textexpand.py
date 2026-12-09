@@ -23,7 +23,7 @@ _ABBREV = [
     (r"Lt\.", "Lieutenant"), (r"Sgt\.", "Sergeant"), (r"Cpl\.", "Corporal"), (r"Rev\.", "Reverend"),
     (r"Hon\.", "Honorable"), (r"Gov\.", "Governor"), (r"Sen\.", "Senator"), (r"Rep\.", "Representative"),
     (r"Mt\.", "Mount"), (r"Jr\.", "Junior"), (r"Sr\.", "Senior"), (r"Msgr\.", "Monsignor"),
-    (r"vs\.", "versus"), (r"etc\.", "et cetera"), (r"i\.e\.", "that is"), (r"e\.g\.", "for example"),
+    (r"vs\.", "versus"), (r"Vs\.", "Versus"), (r"etc\.", "et cetera"), (r"i\.e\.", "that is"), (r"e\.g\.", "for example"),
     (r"cf\.", "compare"), (r"approx\.", "approximately"), (r"Inc\.", "Incorporated"),
     (r"Ltd\.", "Limited"), (r"Co\.", "Company"),
 ]
@@ -68,7 +68,7 @@ def _time(m):
     else:
         words = "%s %d" % (hour, minute)
     if ap:
-        words += " " + ("ay" if ap.lower() == "a" else "pee") + " em"
+        words += " " + ("A M" if ap.lower() == "a" else "pee em")
     return words
 
 
@@ -247,7 +247,7 @@ _AMPM = re.compile(r"(?<=\d)\s?([ap])\.?m\b(\.?)", re.I)
 
 
 def _ampm(m):
-    word = " " + ("ay" if m.group(1).lower() == "a" else "pee") + " em"
+    word = " " + ("A M" if m.group(1).lower() == "a" else "pee em")
     ends = re.match(r"\s*$|\s+[A-Z]", m.string[m.end():]) is not None
     return word + ("." if (m.group(2) or ends) and ends else "")
 
