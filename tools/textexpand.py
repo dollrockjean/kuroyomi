@@ -187,7 +187,9 @@ def _squeeze(m):
     return m.group(1) + m.group(2) * 2 + m.group(3)
 
 
-_HYPHEN = re.compile(r"(?<=[A-Za-z])-(?=[A-Za-z])")
+# Only between two real words (3+ letters each): a stutter ("W-what", "I-I", "Wh-what") and short
+# forms ("e-mail", "T-shirt", "x-ray") keep their hyphen so they are still read as one.
+_HYPHEN = re.compile(r"(?<=[A-Za-z]{3})-(?=[A-Za-z]{3})")
 _SPACED_RANGE = re.compile(r"(?<=\d)\s?[–-]\s?(?=\d)")   # 5-10 -> 5 to 10
 
 
