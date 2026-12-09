@@ -106,6 +106,14 @@ try:
     VS_PARAMS.update(json.loads(os.environ.get("OMNIVOICE_PARAMS") or "{}"))
 except ValueError:
     pass
+# A saved VoiceStudio voice (a clone profile made from one seed-7 clip of the voice above). With the
+# design settings alone the voice is rebuilt from the text on every call, so it changed from line to
+# line: measured 2026-12-09 on 15 paragraphs, pitch spread 9.1 semitones and loudness 9.8 dB (Kokoro:
+# 1.8 st, 2 dB). Conditioning every call on the same clip cut the pitch spread to about 5 st. Used
+# when VoiceStudio has a profile with this name (tools/studio_voice.py makes it); else the design
+# settings. OMNIVOICE_VOICE="" turns it off.
+VS_VOICE = os.environ.get("OMNIVOICE_VOICE", "BYOB Narrator").strip()
+VS_PROFILE = {"checked": 0.0, "id": ""}
 
 
 GPU_ERROR_RE = re.compile(r"CUDA|CUBLAS|cudnn|out of memory|GPU", re.I)
@@ -147,14 +155,34 @@ def vs_key():
         return ""
 
 
+def vs_profile():
+    """Id of the saved Studio voice named VS_VOICE, or "" (looked up at most every 10 minutes)."""
+    import urllib.request
+    if not VS_VOICE:
+        return ""
+    if time.time() - VS_PROFILE["checked"] < 600:
+        return VS_PROFILE["id"]
+    VS_PROFILE["checked"] = time.time()
+    try:
+        req = urllib.request.Request(VS_URL + "/profiles", headers={"Authorization": "Bearer " + vs_key()})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            rows = json.loads(r.read())
+        rows = rows if isinstance(rows, list) else rows.get("profiles") or rows.get("items") or []
+        VS_PROFILE["id"] = next((str(p["id"]) for p in rows if str(p.get("name", "")).strip() == VS_VOICE), "")
+    except Exception as exc:  # noqa: BLE001 - keep the last answer; the design voice still works
+        log("Studio voice lookup failed: %s" % str(exc)[:120])
+    return VS_PROFILE["id"]
+
+
 def vs_pcm(text, voice):
     """int16 mono samples and sample rate for one piece of text from VoiceStudio (127.0.0.1 only)."""
     import io
     import urllib.request
     import wave
     import array
-    body = json.dumps({"model": "omnivoice", "input": text, "voice": "default",
-                       "response_format": "wav", **VS_PARAMS}).encode("utf-8")
+    pid = vs_profile()
+    params = {"voice": pid, "num_step": VS_PARAMS.get("num_step", 32), "seed": VS_PARAMS.get("seed", 7)} if pid else dict(VS_PARAMS, voice="default")
+    body = json.dumps({"model": "omnivoice", "input": text, "response_format": "wav", **params}).encode("utf-8")
     req = urllib.request.Request(VS_URL + "/v1/audio/speech", data=body, headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + vs_key()})
     if time.time() < VS_STATE["cool_until"]:
@@ -449,6 +477,33 @@ LEAD_KEEP_SECONDS = 0.03
 SILENCE_LEVEL = 330  # int16 amplitude, about -40 dB
 
 
+# Every piece is brought to the same speaking level, so one line is never louder than the next. Studio
+# clips varied 9.8 dB from one paragraph to the next (2026-12-09); Kokoro about 2 dB. The level is the
+# median of the voiced 20 ms frames (pauses do not count), the peak is kept under 0.95, and a piece
+# is never raised more than LEVEL_MAX_GAIN_DB (a whisper stays quieter). BYOB_LEVEL_DB=0 turns it off.
+LEVEL_DB = float(os.environ.get("BYOB_LEVEL_DB", "-23") or 0)
+LEVEL_MAX_GAIN_DB = 6.0
+
+
+def level(pcm):
+    import numpy as np
+    a = np.asarray(pcm, dtype="int16")
+    if not LEVEL_DB or a.size < 480:
+        return a
+    x = a.astype("float32") / 32768.0
+    fr = x[: len(x) // 480 * 480].reshape(-1, 480)
+    rms = np.sqrt((fr ** 2).mean(axis=1))
+    rms = rms[rms > 0.01]
+    if not rms.size:
+        return a
+    gain_db = min(LEVEL_DB - 20 * np.log10(float(np.median(rms))), LEVEL_MAX_GAIN_DB)
+    g = 10 ** (gain_db / 20.0)
+    peak = float(np.abs(x).max())
+    if peak * g > 0.95:
+        g = 0.95 / peak
+    return (x * g * 32767.0).clip(-32768, 32767).astype("int16")
+
+
 def shape_paragraph(chunks, sr):
     import numpy as np
     arrs = [np.asarray(c, dtype="int16") for c in chunks if len(c)]
@@ -505,7 +560,8 @@ class Cache:
         self.misses = 0
 
     def key(self, text, voice):
-        extra = json.dumps(VS_PARAMS, sort_keys=True) if voice.startswith("vs_") else ""
+        extra = json.dumps(dict(VS_PARAMS, profile=vs_profile()), sort_keys=True) if voice.startswith("vs_") else ""
+        extra += "|lvl%s" % LEVEL_DB if LEVEL_DB else ""
         # Everything that changes how a paragraph sounds is part of the key, so audio made by an older
         # pipeline is never replayed after an update (RENDER_VERSION: how pieces are cut and joined).
         piece = STUDIO_PIECE_CHARS if voice.startswith("vs_") else "%s/%s/%s" % (STYLE_ROW, MAX_PIECE_CHARS, MIN_PIECE_CHARS)
@@ -631,7 +687,9 @@ class Renderer:
                     pcm, sr = vs_pcm(piece, voice)
                 else:
                     pcm, sr = self.engine.pcm(piece, voice)
-                chunks.append(pcm)
+                # level(): every piece to the same absolute loudness (a Studio paragraph was up to 9.8 dB
+                # off the next); join_pieces(): trim, match within the paragraph, fade, steady pauses.
+                chunks.append(level(pcm))
                 said.append(piece)
             chunks = _audiojoin().join_pieces(chunks, said, sr) if chunks else chunks
             if not chunks:

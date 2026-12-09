@@ -21,7 +21,7 @@ try:
 except ImportError:    # run from inside tools/ (the PC server does)
     import textexpand
 
-VERSION = "p6"  # part of the audio cache key: bump when a rule changes so old audio is redone
+VERSION = "p7"  # part of the audio cache key: bump when a rule changes so old audio is redone
 
 MODALS = {"to", "will", "would", "can", "could", "should", "must", "may", "might", "shall", "do",
           "does", "did", "don't", "didn't", "doesn't", "can't", "cannot", "won't", "wouldn't",

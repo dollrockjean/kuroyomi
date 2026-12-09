@@ -45,7 +45,7 @@ def _money(m):
     if cents and not scale:                       # $2.50 -> 2 dollars 50 (espeak says "two point five zero")
         whole, frac = cents.group(1), cents.group(2)
         unit = names[0] if whole == "1" else names[1]
-        return "%s %s%s" % (whole, unit, "" if frac == "00" else " " + frac)
+        return "%s %s%s" % (whole, unit, "" if frac == "00" else " and %d %s" % (int(frac), "cent" if int(frac) == 1 else "cents"))
     unit = names[0] if (num == "1" and not scale) else names[1]
     return "%s %s%s" % (num, scale + " " if scale else "", unit)
 
@@ -191,6 +191,76 @@ _HYPHEN = re.compile(r"(?<=[A-Za-z])-(?=[A-Za-z])")
 _SPACED_RANGE = re.compile(r"(?<=\d)\s?[–-]\s?(?=\d)")   # 5-10 -> 5 to 10
 
 
+# ---- digits as words (so every PC voice reads a number the same way) ----------------------------
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+         "fifteen sixteen seventeen eighteen nineteen").split()
+_TENS_W = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORD = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth",
+        "nine": "ninth", "twelve": "twelfth"}
+
+
+def words(n):
+    """Cardinal words for 0 <= n < 10**12: 1847 -> one thousand eight hundred forty-seven."""
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS_W[n // 10] + ("" if n % 10 == 0 else "-" + _ONES[n % 10])
+    if n < 1000:
+        return _ONES[n // 100] + " hundred" + ("" if n % 100 == 0 else " " + words(n % 100))
+    for size, name in ((10 ** 9, "billion"), (10 ** 6, "million"), (1000, "thousand")):
+        if n >= size:
+            return words(n // size) + " " + name + ("" if n % size == 0 else " " + words(n % size))
+    return str(n)
+
+
+def ordinal_words(n):
+    """8 -> eighth, 21 -> twenty-first, 40 -> fortieth."""
+    w = words(n)
+    head, sep, last = w.rpartition("-") if "-" in w.rsplit(" ", 1)[-1] else w.rpartition(" ")
+    if last in _ORD:
+        last = _ORD[last]
+    elif last.endswith("y"):
+        last = last[:-1] + "ieth"
+    else:
+        last += "th"
+    return head + sep + last
+
+
+_ORDINAL_NUM = re.compile(r"\b(\d+)(?:st|nd|rd|th)\b", re.I)
+_DECIMAL = re.compile(r"(?<![\w.])(\d+)\.(\d+)\b")
+_PLAIN_NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?![\d,])|(?<![\w.,])\d+(?![\w]|[.,]\d)")
+
+
+def _plain_number(m):
+    n = int(m.group(0).replace(",", ""))
+    return words(n) if n < 10 ** 12 else m.group(0)
+
+
+def spell_numbers(t):
+    t = _ORDINAL_NUM.sub(lambda m: ordinal_words(int(m.group(1))) if int(m.group(1)) < 10 ** 12 else m.group(0), t)
+    t = _DECIMAL.sub(lambda m: words(int(m.group(1))) + " point " + " ".join(_ONES[int(c)] for c in m.group(2)), t)
+    return _PLAIN_NUM.sub(_plain_number, t)
+
+
+# "3 p.m." / "9am" after a number. The full stop stays when the sentence ends there.
+_AMPM = re.compile(r"(?<=\d)\s?([ap])\.?m\b(\.?)", re.I)
+
+
+def _ampm(m):
+    word = " " + ("ay" if m.group(1).lower() == "a" else "pee") + " em"
+    ends = re.match(r"\s*$|\s+[A-Z]", m.string[m.end():]) is not None
+    return word + ("." if (m.group(2) or ends) and ends else "")
+
+
+# Fantasy names with an inner apostrophe ("Vyr'neth"): Kokoro garbles the stop. Contractions stay.
+_NAME_APOS = re.compile(r"\b([A-Z][a-z]+)['\u2019]([a-z]+)\b")
+_CONTRACTION_TAIL = re.compile(r"^(s|t|d|m|ll|re|ve)$", re.I)
+
+
+def _name_apostrophe(m):
+    return m.group(0) if _CONTRACTION_TAIL.match(m.group(2)) else m.group(1) + m.group(2)
+
+
 def expand(text, mode="kokoro"):
     """The text with numbers, abbreviations and symbols spelled the way they are said.
     mode "kokoro" also splits hyphenated words (espeak runs them together); Studio keeps hyphens."""
@@ -206,6 +276,7 @@ def expand(text, mode="kokoro"):
     t = _ETC_END.sub(lambda m: m.group(0) + ".", t)
     t = _MONEY.sub(_money, t)
     t = _TIME.sub(_time, t)
+    t = _AMPM.sub(_ampm, t)
     for rx, repl in _UNIT_RE:
         t = rx.sub(repl, t)
     t = _DECADE.sub(_decade, t)
@@ -214,6 +285,8 @@ def expand(text, mode="kokoro"):
     t = _RULER_RE.sub(_ruler, t)
     t = _CARDINAL_RE.sub(_cardinal, t)
     t = _SPACED_RANGE.sub(" to ", t)
+    t = _NAME_APOS.sub(_name_apostrophe, t)
+    t = spell_numbers(t)
     if mode != "studio":
         t = _HYPHEN.sub(" ", t)
         t = _SOUNDS_RE.sub(_sound, t)
