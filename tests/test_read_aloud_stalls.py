@@ -63,6 +63,14 @@ class ReadAloudStallTests(unittest.TestCase):
         self.assertEqual(r["streakAfterGood"], 0, "a good PC line must clear the failure count")
         self.assertFalse(r["usableAfterThreeInARow"], "a run of failures should still mark the PC down")
 
+    def test_a_voice_that_cannot_be_reached_is_asked_again_never_replaced_by_the_phone_voice(self):
+        r = run("cloud-down-asks-again")
+        self.assertEqual(r["spoken"], [], "the phone's own voice spoke without being switched on")
+        self.assertFalse(r["usingDevice"])
+        self.assertTrue(r["retryLogged"], "the reader did not ask the voice again")
+        self.assertGreaterEqual(r["fetchCount"], 2)
+        self.assertTrue(r["stillPlaying"])
+
     def test_a_play_that_never_starts_is_timed_out(self):
         r = run("play-hangs")
         self.assertEqual(r["afterTimeout"], 1)

@@ -815,6 +815,44 @@ const TTSEngine = {
     return true;
   },
 
+  // The phone's own voice is a last resort that most listeners hate, so it is only used when the
+  // listener turned "Device voice backup" on (Rocco 2026-12-09: it kept popping up by itself).
+  deviceBackupAllowed() {
+    try { return localStorage.getItem('byob_device_backup') === '1'; } catch (e) { return false; }
+  },
+
+  setDeviceBackup(on) {
+    try { localStorage.setItem('byob_device_backup', on ? '1' : '0'); } catch (e) {}
+    this.persistEngineSetting('device_backup', !!on);
+  },
+
+  // The chosen voice did not answer for this line. Without Device voice backup it is asked again a
+  // few times (a hiccup nearly always passes), and if it still fails the reader pauses and says why:
+  // never a silent switch to the phone's voice. Returns true when it handled the failure.
+  retryCloudInsteadOfDevice(index, why) {
+    if (this.deviceBackupAllowed()) return false;
+    const sessionId = this.playbackSessionId;
+    this._fgRetry = (this._fgRetryIndex === index) ? (this._fgRetry || 0) + 1 : 1;
+    this._fgRetryIndex = index;
+    this.isLoading = false;
+    const waits = [1500, 3000, 5000, 8000, 12000, 15000];
+    if (this._fgRetry > waits.length) {
+      this._fgRetry = 0;
+      this.pauseWithReason(navigator.onLine === false
+        ? "You're offline and this part isn't saved on the phone."
+        : "The voice can't be reached right now.");
+      return true;
+    }
+    this.logEvent(`paragraph ${index}: voice failed (${why}), asking again (${this._fgRetry}/${waits.length})`);
+    if (this._fgRetry === 2 && window.App && typeof window.App.showToast === 'function') {
+      window.App.showToast('The voice is slow, trying again…');
+    }
+    setTimeout(() => {
+      if (this.playbackSessionId === sessionId && this.isPlaying && !this.isPaused) this.speakParagraph(index);
+    }, waits[this._fgRetry - 1]);
+    return true;
+  },
+
   bindAudioElementEvents() {
     if (this._onEndedHandler) {
       this.audioElement.removeEventListener('ended', this._onEndedHandler);
@@ -899,7 +937,8 @@ const TTSEngine = {
       if (!this.isLoading) {
         const el = this.paragraphs[this.currentIndex];
         const text = el ? el.innerText.trim() : '';
-        if (text && !this.holdInBackgroundInsteadOfDevice(this.currentIndex, 'audio error')) {
+        if (text && !this.holdInBackgroundInsteadOfDevice(this.currentIndex, 'audio error')
+            && !this.retryCloudInsteadOfDevice(this.currentIndex, 'audio error')) {
           this.setDeviceVoiceMode(true);
           this.updateAudiobookModalContent();
           this.speakWithDeviceVoice(text, this.currentIndex);
@@ -1178,6 +1217,11 @@ const TTSEngine = {
       el.addEventListener('change', (e) => this.commitPitch(e.target.value));
     };
     bindPitchSlider('ttsPitchSlider');
+    const backupToggle = document.getElementById('ttsDeviceBackupToggle');
+    if (backupToggle) {
+      backupToggle.checked = this.deviceBackupAllowed();
+      backupToggle.addEventListener('change', () => this.setDeviceBackup(backupToggle.checked));
+    }
     bindPitchSlider('audiobookModalPitchSlider');
     bindPitchSlider('audiobookCogPitchSlider');
 
@@ -2700,7 +2744,7 @@ const TTSEngine = {
     const cacheKey = this.cacheKeyFor(textToSpeak, this.selectedVoice, this.pitch, nextEngine);
     const isCached = this.blobCache.has(cacheKey);
     let started = null;
-    if (isCached && navigator.onLine) {
+    if (isCached) {
       try {
         const cachedUrl = this.blobCache.get(cacheKey);
         if (this._handoffUrl && this._handoffUrl === cachedUrl && this.audioElement.src === cachedUrl && !this.audioElement.paused && !this.audioElement.ended) {
@@ -2750,8 +2794,10 @@ const TTSEngine = {
       this.updateAudiobookModalContent();
     }
 
-    // If device is offline
-    if (!navigator.onLine) {
+    // Offline and nothing saved for this line. navigator.onLine is often wrong (captive wifi, a phone
+    // waking up), so the cloud and the phone's saved audio are still tried below; only a listener who
+    // turned Device voice backup on goes straight to the phone's own voice.
+    if (!started && !navigator.onLine && this.deviceBackupAllowed()) {
       this.releaseAudioSession();
       this.isLoading = false;
       this.setDeviceVoiceMode(true);
@@ -2821,6 +2867,7 @@ const TTSEngine = {
       }
       if (this.isNoSignal()) this.warnRanOut(document.hidden);
       if (this.holdInBackgroundInsteadOfDevice(index, err && err.name ? err.name : 'error')) return;
+      if (this.retryCloudInsteadOfDevice(index, err && err.name ? err.name : 'error')) return;
       this.logEvent(`cloud voice failed (${err && err.name ? err.name : 'error'}), using device voice for paragraph ${index}`);
       console.warn('Cloud TTS synthesis failed, using device voice fallback for this paragraph:', err);
       this.releaseAudioSession();

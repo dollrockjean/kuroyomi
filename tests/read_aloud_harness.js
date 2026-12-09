@@ -9,6 +9,7 @@
 //   play-hangs          play() never settles and the element never moves
 //   long-line-plays     audio that is really moving must never be cut off by the line timeout
 //   bad-line-keeps-voice  the PC voice cannot read one line: only that line uses Edge, the book stays on the PC voice
+//   cloud-down-asks-again  the voice cannot be reached and Device voice backup is off: ask again, never speak with the phone's voice
 //   device-ios          the phone's voice: late voice list, tap unlock, cancel-then-speak, not-allowed
 'use strict';
 const fs = require('fs');
@@ -26,6 +27,7 @@ function fakeFetch(url, opts) {
   if (u.pathname !== '/api/tts/speak') return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
   const text = u.searchParams.get('text');
   fetched.push(text);
+  if (scenario === 'cloud-down-asks-again') return Promise.resolve({ ok: false, status: 502, headers: { get: () => null }, blob: async () => new Blob([]) });
   if (scenario === 'fetch-hangs' && text.indexOf('Stuck') === 0) {
     return new Promise((_res, rej) => {
       // Only our own abort can end it, and the line timeout must not wait for that
@@ -106,6 +108,7 @@ const paragraphs = {
   'long-line-plays': ['A long line that really is playing.', 'The next line.'],
   'device-ios': ['Phone voice line one.', 'Phone voice line two.'],
   'bad-line-keeps-voice': ['Placeholder line.'],
+  'cloud-down-asks-again': ['The voice is down.', 'Second line.'],
 }[scenario];
 const els = paragraphs.map((t) => ({
   innerText: t, textContent: t,
@@ -114,6 +117,7 @@ const els = paragraphs.map((t) => ({
 }));
 
 const store = new Map();
+if (/device|ellipsis-device|fetch-hangs|play-hangs/.test(scenario)) store.set('byob_device_backup', '1');   // these scenarios are about the phone's own voice
 const win = {
   ReaderSettings: {}, addEventListener: noop, innerWidth: 440, innerHeight: 956,
   location: { href: 'https://byob.test/' }, scrollY: 0,
@@ -223,6 +227,14 @@ async function tick(n, ms) {
     for (const t of ['Bad line two.', 'Bad line three.', 'Bad line four.']) await fetchLine(t);
     out.usableAfterThreeInARow = T.kokoroUsable();
     out.events = events.filter((e) => /PC voice/.test(e));
+  } else if (scenario === 'cloud-down-asks-again') {
+    T.start(0);
+    await sleep(2200);     // the first asks again (1.5 s) and the second asks again too
+    out.spoken = spoken.filter((s) => s.volume !== 0).map((s) => s.text);
+    out.usingDevice = T.isUsingDeviceVoice;
+    out.fetchCount = fetched.length;
+    out.retryLogged = events.some((e) => /asking again/.test(e));
+    out.stillPlaying = T.isPlaying && !T.isPaused;
   } else if (scenario === 'device-ios') {
     // 1. Voices arrive late, through voiceschanged
     T.init(noop);
@@ -242,6 +254,7 @@ async function tick(n, ms) {
     out.primerSpoken = spoken.some((s) => s.volume === 0);
     T.stop();
     // 3. Later, with no tap, the cloud voice fails and the phone's voice takes over
+    T.blobCache.clear();   // nothing saved for the line, or it would simply play from the saved audio
     sandbox.navigator.onLine = false;
     T.isPlaying = true; T.isPaused = false;
     synth.paused = true;          // iOS left it paused after an interruption
@@ -251,6 +264,7 @@ async function tick(n, ms) {
     out.droppedSpeaks = synthLog.filter((l) => /:dropped|:paused/.test(l) && !/" "/.test(l));
     out.resumed = synthLog.includes('resume');
     // 4. A phone that was never tapped refuses: it must pause and ask, not race through the chapter
+    T.blobCache.clear();
     T.stop();
     allowed = false;
     T._speechPrimed = false;
