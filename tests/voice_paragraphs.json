@@ -1,0 +1,17 @@
+[
+  {"id": "dialogue", "text": "\"I told you not to come here,\" Kael said. \"Now they know.\" Varyn shrugged, and the lantern light flickered across his scarred face. \"Then let them come.\""},
+  {"id": "ellipsis", "text": "\"...Okay.\" She paused... then smiled. \"Maybe... maybe you were right all along.\""},
+  {"id": "numbers", "text": "The caravan carried 1,000 sacks of grain, 2,500 gold coins, and 3.5 tons of salted fish. It left on March 3rd, 1847, and arrived 12 days later at 6:45 a.m."},
+  {"id": "money", "text": "He paid $5 for the map and £20 for the guide, though the guide was worth 100% less than the map. The Third Duke ruled for 40 years; Henry VIII never did."},
+  {"id": "abbrev", "text": "Dr. Alder and Mr. Smith met Mrs. Hale at St. Mary's on Elm St. at 5 p.m. \"Vs. the odds, etc., we did well,\" said Prof. Thorne, i.e. the old man."},
+  {"id": "names", "text": "Zhaerith of the Veyl Marches carried the blade Kaelthorne across the Sundering. Lord Xanthos Vrael, ruler of Ishmadar, had never forgotten Aeloria Thistledown."},
+  {"id": "caps", "text": "THE DOOR EXPLODED INWARD. \"RUN!\" he screamed. The NASA engineers and the FBI agents stared at the UFO, which hummed softly at 440 Hz."},
+  {"id": "heteronyms", "text": "She read the letter twice, then wound the clock. The lead pipe was heavy, and he would lead them out before the wind could close the door. They live near a live wire."},
+  {"id": "longsentence", "text": "The old road wound through the valley for what felt like an eternity, past farms that had long since been abandoned, past rivers swollen with the spring melt, past standing stones whose carvings no living person could read, until at last, as the sun sank behind the mountains and painted the clouds in shades of copper and rose, the travelers saw the lights of the city gleaming in the distance."},
+  {"id": "shortlines", "text": "No. Never. Not again. He turned away. \"Why?\" \"Because.\" Silence."},
+  {"id": "hyphens", "text": "The well-known, half-forgotten, ten-year-old tale of the sky-bound knight-errant was retold in a non-stop, mid-winter, twenty-first-century style."},
+  {"id": "roman", "text": "Chapter XIV: King Louis XVI sat upon the throne, and Pope Leo XIII blessed the war of World War II, Part III. Volume IV was never found."},
+  {"id": "system", "text": "[Level Up] You have reached Level 15 (15/15). Strength +3, Agility +2. Skill acquired: Shadow Step (Rank C). HP: 1,250/2,000."},
+  {"id": "quotes_nested", "text": "He said, \"She told me, 'Go home,' and I did.\" 'Twas the night before, and 'em lads were runnin' 'round like it was nobody's business."},
+  {"id": "narration", "text": "Rain hammered the slate roofs of Tarnhollow as the bells tolled midnight. In the cellar beneath the chapel, Mira counted the candles again: seven, eight, nine. One was missing. She knew, with a certainty that chilled her, that someone had been here before her."}
+]

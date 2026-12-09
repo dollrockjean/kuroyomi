@@ -49,6 +49,11 @@ DEFAULT_DATA = os.path.join(HOME, "BYoB Backups", "kokoro")
 MAX_TEXT = 6000
 CACHE_MAX_BYTES = 3 * 1024 * 1024 * 1024  # 3 GB of narrated paragraphs
 CACHE_TARGET_BYTES = 2 * 1024 * 1024 * 1024
+STYLE_ROW = int(os.environ.get("KOKORO_STYLE_ROW", "200") or 0)  # see Engine.style_for; 0 = off
+MAX_PIECE_CHARS = int(os.environ.get("KOKORO_PIECE_CHARS", "280") or 280)  # sentences are grouped up to this
+RENDER_VERSION = "r2"  # bump when the way pieces are cut, levelled or joined changes
+MIN_PIECE_CHARS = 14  # a sentence shorter than this joins its neighbour (very short calls are the least steady)
+STUDIO_PIECE_CHARS = int(os.environ.get("STUDIO_PIECE_CHARS", "420") or 420)  # Studio drifts per call: fewer, longer calls
 MP3_BITRATE = 48  # kbps mono: speech-clean and ~6 KB per second of audio over cellular
 
 # Edge voice -> closest Kokoro narrator, so a saved Edge voice keeps roughly the same character.
@@ -243,11 +248,12 @@ def add_cuda_dlls_to_path():
     return added
 
 
-def split_sentences(text, max_chars=420):
+def split_sentences(text, max_chars=None):
     """Break a paragraph into speakable pieces. Rendering piece by piece lets the first audio leave
     the PC sooner, and keeps any single model call short. Every piece has at least one letter or
     digit (a piece of only punctuation makes Studio mumble and gives Kokoro nothing to say, so it
     joins its neighbour), and no piece is ever empty. Text with nothing to say gives no pieces."""
+    max_chars = max_chars or MAX_PIECE_CHARS
     pieces = []
     for piece in _sentences(text):
         if not speechclean.has_speech(piece) and pieces:
@@ -260,15 +266,22 @@ def split_sentences(text, max_chars=420):
             pieces.append(piece)
     if len(pieces) == 1 and not speechclean.has_speech(pieces[0]):
         return []
+    # One sentence per model call, so the pause between sentences is ours (audiojoin) and not
+    # whatever the installed kokoro-onnx adds (measured 120-715 ms, uneven, 2026-12-09). A sentence
+    # shorter than MIN_PIECE_CHARS ("No.", "He nodded.") rides along with the next one: a very short
+    # call is the least steady kind. Never past max_chars.
     parts, buf = [], ""
     for piece in pieces:
-        if buf and len(buf) + 1 + len(piece) > max_chars:
+        if buf and (len(buf) >= MIN_PIECE_CHARS or len(buf) + 1 + len(piece) > max_chars):
             parts.append(buf)
             buf = piece
         else:
             buf = (buf + " " + piece).strip()
     if buf:
-        parts.append(buf)
+        if parts and len(buf) < MIN_PIECE_CHARS and len(parts[-1]) + 1 + len(buf) <= max_chars:
+            parts[-1] = parts[-1] + " " + buf
+        else:
+            parts.append(buf)
     # A single sentence longer than max_chars still has to be cut somewhere: do it at a comma or space.
     out = []
     for p in parts:
@@ -365,6 +378,30 @@ class Engine:
         self.kokoro = Kokoro.from_session(session, os.path.join(self.models_dir, "voices-v1.0.bin"))
         self.device = "cpu"
 
+    def style_for(self, voice):
+        """What to hand Kokoro as the voice: the same style row whatever the piece's length.
+
+        Kokoro picks its style vector by how many phonemes the piece has, so a 3-word sentence and a
+        40-word one are read in measurably different voices (a short piece is about 3 dB louder and
+        paced differently: checked 2026-12-09 with tools/voice_audit.py). Read sentence by sentence
+        that is "switching tone between sentences". Using one row (KOKORO_STYLE_ROW, default 200
+        phonemes, a mid-length row every length sounds right in) keeps one voice through the book.
+        0 puts back the model's own choice; any failure also falls back to it."""
+        row = STYLE_ROW
+        if row <= 0 or voice.startswith("vs_"):
+            return voice
+        cache = self.__dict__.setdefault("_styles", {})
+        if voice not in cache:
+            try:
+                import numpy as np
+                full = self.kokoro.get_voice_style(voice)
+                one = np.asarray(full)[min(row, len(full)) - 1]
+                cache[voice] = np.repeat(one[None], len(full), axis=0)
+            except Exception as exc:  # noqa: BLE001
+                log("fixed voice style unavailable for %s (%s); using the model's own" % (voice, exc))
+                cache[voice] = voice
+        return cache[voice]
+
     def pcm(self, text, voice):
         """int16 mono samples for one piece of text.
 
@@ -376,7 +413,7 @@ class Engine:
         with self.lock:
             t0 = time.time()
             try:
-                samples, sr = self.kokoro.create(text, voice=voice, speed=1.0, lang="en-us")
+                samples, sr = self.kokoro.create(text, voice=self.style_for(voice), speed=1.0, lang="en-us")
             except Exception as exc:  # noqa: BLE001
                 if self.device != "cuda" or not GPU_ERROR_RE.search(str(exc)):
                     raise
@@ -384,7 +421,7 @@ class Engine:
                 self.gpu_lost = time.time()
                 self._load_cpu()
                 t0 = time.time()
-                samples, sr = self.kokoro.create(text, voice=voice, speed=1.0, lang="en-us")
+                samples, sr = self.kokoro.create(text, voice=self.style_for(voice), speed=1.0, lang="en-us")
             dt = time.time() - t0
         self.sample_rate = sr
         arr = np.asarray(samples, dtype="float32")
@@ -443,6 +480,12 @@ def encode_mp3(pcm_chunks, sample_rate):
     return bytes(out)
 
 
+def _audiojoin():
+    """tools/audiojoin.py, loaded when a paragraph is joined (it needs numpy, the voices already do)."""
+    import audiojoin
+    return audiojoin
+
+
 def silence_mp3(sample_rate, seconds=0.6):
     """A short silent clip: the answer for a line that has nothing to say ("…", a lone quote mark)."""
     import numpy as np
@@ -463,9 +506,13 @@ class Cache:
 
     def key(self, text, voice):
         extra = json.dumps(VS_PARAMS, sort_keys=True) if voice.startswith("vs_") else ""
-        return hashlib.sha256(("%s|%s|%d|%s|%s|%s|g%s" % (voice, text, MP3_BITRATE, pronounce.VERSION,
-                                                        pronounce.user_version(), extra,
-                                                        PARA_GAP_SECONDS)).encode("utf-8")).hexdigest()
+        # Everything that changes how a paragraph sounds is part of the key, so audio made by an older
+        # pipeline is never replayed after an update (RENDER_VERSION: how pieces are cut and joined).
+        piece = STUDIO_PIECE_CHARS if voice.startswith("vs_") else "%s/%s/%s" % (STYLE_ROW, MAX_PIECE_CHARS, MIN_PIECE_CHARS)
+        return hashlib.sha256(("%s|%s|%d|%s|%s|%s|g%s|%s|%s" % (voice, text, MP3_BITRATE, pronounce.VERSION,
+                                                              pronounce.user_version(), extra,
+                                                              PARA_GAP_SECONDS, RENDER_VERSION,
+                                                              piece)).encode("utf-8")).hexdigest()
 
     def path(self, key):
         return os.path.join(self.dir, key[:2], key + ".mp3")
@@ -578,12 +625,15 @@ class Renderer:
             if studio and changes:
                 # One line per Studio clip: which homographs were respelled and how (listen-check aid).
                 log("studio respell: " + ", ".join("%s->%s" % c for c in changes))
-            for piece in split_sentences(spoken):
+            said = []
+            for piece in split_sentences(spoken, max_chars=STUDIO_PIECE_CHARS if studio else None):
                 if voice.startswith("vs_"):
                     pcm, sr = vs_pcm(piece, voice)
                 else:
                     pcm, sr = self.engine.pcm(piece, voice)
                 chunks.append(pcm)
+                said.append(piece)
+            chunks = _audiojoin().join_pieces(chunks, said, sr) if chunks else chunks
             if not chunks:
                 return silence_mp3(sr), False
             data = encode_mp3(shape_paragraph(chunks, sr), sr)

@@ -65,7 +65,8 @@ class RenderTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.engine = FakeEngine()
         self.renderer = ks.Renderer(self.engine, ks.Cache(self.tmp.name))
-        self.saved = (ks.encode_mp3, ks.shape_paragraph, ks.silence_mp3, ks.vs_pcm)
+        self.saved = (ks.encode_mp3, ks.shape_paragraph, ks.silence_mp3, ks.vs_pcm, ks._audiojoin)
+        ks._audiojoin = lambda: type("J", (), {"join_pieces": staticmethod(lambda pieces, texts, sr: pieces)})
         ks.encode_mp3 = lambda chunks, sr: b"MP3:" + b"|".join(b"c" for _ in chunks)
         ks.shape_paragraph = lambda chunks, sr: chunks
         ks.silence_mp3 = lambda sr, seconds=0.6: b"SILENCE"
@@ -77,7 +78,7 @@ class RenderTests(unittest.TestCase):
         ks.vs_pcm = fake_vs
 
     def tearDown(self):
-        ks.encode_mp3, ks.shape_paragraph, ks.silence_mp3, ks.vs_pcm = self.saved
+        ks.encode_mp3, ks.shape_paragraph, ks.silence_mp3, ks.vs_pcm, ks._audiojoin = self.saved
         self.tmp.cleanup()
 
     def test_a_line_with_nothing_to_say_is_silence_not_an_error(self):

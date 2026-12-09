@@ -16,7 +16,12 @@ import json
 import os
 import re
 
-VERSION = "p5"  # part of the audio cache key: bump when a rule changes so old audio is redone
+try:
+    from tools import textexpand
+except ImportError:    # run from inside tools/ (the PC server does)
+    import textexpand
+
+VERSION = "p6"  # part of the audio cache key: bump when a rule changes so old audio is redone
 
 MODALS = {"to", "will", "would", "can", "could", "should", "must", "may", "might", "shall", "do",
           "does", "did", "don't", "didn't", "doesn't", "can't", "cannot", "won't", "wouldn't",
@@ -203,6 +208,10 @@ def fix(text, cmu=False, mode=None, log=None):
     if not text:
         return text
     mode = mode or ("cmu" if cmu else "kokoro")
+    if mode != "cmu":
+        # Numbers, abbreviations and symbols as words ("$5", "Henry VIII", "1847", "Dr."): espeak
+        # reads these backwards or spells them out (tools/textexpand.py has the measured list).
+        text = textexpand.expand(text, mode)
     out = []
     in_quote = False
     for part in re.split(r'(["“”])', text):
