@@ -66,6 +66,11 @@ class TextExpandTests(unittest.TestCase):
         self.assertEqual([textexpand.ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111)],
                          ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "101st", "111th"])
 
+    def test_a_stutter_and_short_forms_keep_their_hyphen(self):
+        self.assertEqual(textexpand.expand("W-what? I-I can't. S-so... e-mail, T-shirt, x-ray, Wh-what."),
+                         "W-what? I-I can't. S-so... e-mail, T-shirt, x-ray, Wh-what.")
+        self.assertEqual(textexpand.expand("well-known, ten-year-old"), "well known, ten year old")
+
     def test_words_and_ordinals(self):
         for n, w in ((0, "zero"), (13, "thirteen"), (40, "forty"), (101, "one hundred one"), (1000, "one thousand"),
                      (2500, "two thousand five hundred"), (1000000, "one million")):
