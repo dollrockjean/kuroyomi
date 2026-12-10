@@ -296,6 +296,16 @@ def kokoro_request_key(info):
     return ((info or {}).get("token") or "").strip() or KOKORO_KEY
 
 
+def looks_like_audio(data):
+    """True for an MP3 (ID3 tag or frame sync), WAV, Ogg or FLAC body of a sensible size."""
+    if not data or len(data) < 200:
+        return False
+    head = bytes(data[:4])
+    if head[:3] == b"ID3" or head in (b"RIFF", b"OggS", b"fLaC"):
+        return True
+    return head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+
+
 def fetch_kokoro_audio(info, text, voice, timeout=20):
     """Ask the PC for one paragraph as MP3. Returns the bytes, or None so the caller uses Edge."""
     import urllib.request as _ur
@@ -310,7 +320,11 @@ def fetch_kokoro_audio(info, text, voice, timeout=20):
             if r.status != 200:
                 return None
             data = r.read()
-        return data if data[:1] else None
+        if not looks_like_audio(data):
+            # A sign-in or error page answered with 200 must not go out (and be stored) as the voice.
+            print(f"[TTS] PC voice answered with something that is not audio ({len(data or b'')} bytes)")
+            return None
+        return data
     except Exception as exc:  # noqa: BLE001 - any failure means fall back to Edge
         print(f"[TTS] PC voice unreachable ({type(exc).__name__}): {exc}")
         return None
@@ -371,20 +385,62 @@ def prune_tts_cache():
     try:
         entries = []
         total = 0
+        now = time.time()
         for name in os.listdir(TTS_CACHE_DIR):
             path = os.path.join(TTS_CACHE_DIR, name)
-            st = os.stat(path)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue  # removed by another thread a moment ago
+            if ".tmp" in name:
+                # a write still going on is left alone; one left over from a crash goes
+                if now - st.st_mtime > 3600:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                continue
             entries.append((st.st_mtime, st.st_size, path))
             total += st.st_size
         if total <= _TTS_CACHE_MAX_BYTES:
             return
         for _, size, path in sorted(entries):
-            os.remove(path)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             total -= size
             if total <= _TTS_CACHE_TARGET_BYTES:
                 break
     except OSError:
         pass
+
+def _read_tts_cache(path):
+    """The cached audio, or None (missing, empty, or removed by the pruner a moment ago)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        return data or None
+    except OSError:
+        return None
+
+
+def _write_tts_cache(path, data):
+    """Write to a temporary name and rename into place, so a reader never sees half a file and a
+    crash mid-write never leaves a cut-off clip that is served forever."""
+    tmp = "%s.tmp%d" % (path, threading.get_ident())
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        _note_tts_cache_write()
+    except OSError as exc:
+        print(f"[TTS] could not store audio in the cache ({type(exc).__name__}): {exc}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
 
 def _note_tts_cache_write():
     global _tts_cache_writes
@@ -470,9 +526,10 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
     cache_key = hashlib.sha256(
         f"{voice}_{norm_rate}_{norm_pitch}_{clean_text}".encode('utf-8')).hexdigest()
     cache_file = os.path.join(TTS_CACHE_DIR, f"{cache_key}.mp3")
-    if os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:
-        with open(cache_file, "rb") as f:
-            return f.read()
+    cached = _read_tts_cache(cache_file)
+    if cached:
+        return cached
+    timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
 
     # Deduplicate concurrent requests for the exact same paragraph to prevent duplicate WebSockets
     wait_event = None
@@ -484,11 +541,10 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
             _IN_FLIGHT_TTS[cache_key] = threading.Event()
 
     if wait_event is not None:
-        wait_event.wait(timeout=25.0)
-        if os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:
-            with open(cache_file, "rb") as f:
-                return f.read()
-        return None
+        # Wait as long as the first try may take (it used to give up after 25 s while the render it
+        # waited on was allowed up to 90 s, and the request failed for nothing).
+        wait_event.wait(timeout=timeout_sec + 5.0)
+        return _read_tts_cache(cache_file)
 
     try:
         import edge_tts
@@ -511,25 +567,22 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
                     return b"".join(results)
             return await _synth_single(clean_text, v, r, p)
 
-        timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
         with TTS_CONCURRENCY_SEMAPHORE:
             data = asyncio.run(asyncio.wait_for(_run(voice, norm_rate, norm_pitch), timeout=timeout_sec))
             if data and len(data) > 100:
-                with open(cache_file, "wb") as f:
-                    f.write(data)
-                _note_tts_cache_write()
+                _write_tts_cache(cache_file, data)
                 return data
     except Exception as e:
         print(f"[TTS] Neural TTS synthesis error ({type(e).__name__}) for voice='{voice}' rate='{norm_rate}' pitch='{norm_pitch}': {e}")
         try:
             time.sleep(0.3)
             with TTS_CONCURRENCY_SEMAPHORE:
-                timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
                 data = asyncio.run(asyncio.wait_for(_run(voice, "+0%", "+0Hz"), timeout=timeout_sec))
                 if data and len(data) > 100:
-                    with open(cache_file, "wb") as f:
-                        f.write(data)
-                    _note_tts_cache_write()
+                    # The retry is at the plain rate and pitch: only store it where that is what was asked
+                    # for, or every later request at this pitch gets the plain one from the cache.
+                    if norm_rate == "+0%" and norm_pitch == "+0Hz":
+                        _write_tts_cache(cache_file, data)
                     return data
         except Exception as retry_err:
             print(f"[TTS] Retry failed ({type(retry_err).__name__}) for voice='{voice}': {retry_err}")
