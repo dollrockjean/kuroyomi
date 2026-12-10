@@ -139,3 +139,50 @@ class EdgeRetry(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StudioLineFitsThePhonesWait(unittest.TestCase):
+    """Studio + its retry + the Kokoro stand-in must never outlast the phone's 50 s wait."""
+
+    def setUp(self):
+        self.now = [1000.0]
+        self.asked = []
+
+        def fake_fetch(info, text, voice, timeout=20):
+            self.asked.append((voice, round(timeout, 1)))
+            self.now[0] += timeout  # every ask runs to its timeout: a stalled PC
+            return None
+
+        p1 = mock.patch.object(server, "fetch_kokoro_audio", side_effect=fake_fetch)
+        p2 = mock.patch.object(server.time, "time", side_effect=lambda: self.now[0])
+        p3 = mock.patch.object(server.time, "sleep", side_effect=lambda s: None)
+        for p in (p1, p2, p3):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_no_deadline_keeps_the_old_behaviour(self):
+        self.assertIsNone(server.fetch_kokoro_audio_retry({"url": "u"}, "Hi.", "am_michael", timeout=20))
+        self.assertEqual(self.asked, [("am_michael", 20)])
+
+    def test_stalled_studio_then_stand_in_stays_inside_the_budget(self):
+        start = self.now[0]
+        deadline = start + server.STUDIO_LINE_BUDGET_SECONDS
+        server.fetch_kokoro_audio_retry({"url": "u"}, "Hi.", "vs_x", timeout=45, deadline=deadline)
+        server.fetch_kokoro_audio_retry({"url": "u"}, "Hi.", "am_michael", deadline=deadline)
+        self.assertLessEqual(self.now[0] - start, 50 - 3)
+        # Studio got its full 45 s; the stand-in was not started with under 3 s left
+        self.assertEqual(self.asked, [("vs_x", 45)])
+
+    def test_quick_studio_failure_leaves_time_for_the_stand_in(self):
+        def quick_fail(info, text, voice, timeout=20):
+            self.asked.append((voice, round(timeout, 1)))
+            self.now[0] += 1.0 if voice.startswith("vs_") else 2.0
+            return None if voice.startswith("vs_") else MP3
+        server.fetch_kokoro_audio.side_effect = quick_fail
+        start = self.now[0]
+        deadline = start + server.STUDIO_LINE_BUDGET_SECONDS
+        self.assertIsNone(server.fetch_kokoro_audio_retry({"url": "u"}, "Hi.", "vs_x", timeout=45, deadline=deadline))
+        got = server.fetch_kokoro_audio_retry({"url": "u"}, "Hi.", "am_michael", deadline=deadline)
+        self.assertEqual(got, MP3)
+        self.assertEqual([v for v, _ in self.asked], ["vs_x", "vs_x", "am_michael"])
+        self.assertLessEqual(max(t for _, t in self.asked), 45)

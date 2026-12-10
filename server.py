@@ -330,19 +330,37 @@ def fetch_kokoro_audio(info, text, voice, timeout=20):
         return None
 
 
-def fetch_kokoro_audio_retry(info, text, voice, timeout=20):
+def fetch_kokoro_audio_retry(info, text, voice, timeout=20, deadline=None):
     """fetch_kokoro_audio, asked once more when the PC answered a failure quickly (a blip, or a line
     it choked on): one bad answer must not send the paragraph to the cloud voice. A slow failure
-    (a timeout) is not asked again, the listener has already waited long enough."""
+    (a timeout) is not asked again, the listener has already waited long enough.
+
+    deadline (a time.time() value) caps the whole thing: no ask is started, or allowed to run, past
+    it, so the answer always reaches the phone before the phone stops waiting for it."""
+    def budget():
+        if deadline is None:
+            return timeout
+        return min(timeout, deadline - time.time())
+
     started = time.time()
-    data = fetch_kokoro_audio(info, text, voice, timeout=timeout)
+    if budget() < PC_MIN_ASK_SECONDS:
+        return None
+    data = fetch_kokoro_audio(info, text, voice, timeout=budget())
     if data is None and time.time() - started < PC_QUICK_FAIL_SECONDS:
         time.sleep(0.4)
-        data = fetch_kokoro_audio(info, text, voice, timeout=timeout)
+        if budget() < PC_MIN_ASK_SECONDS:
+            return None
+        data = fetch_kokoro_audio(info, text, voice, timeout=budget())
     return data
 
 
 PC_QUICK_FAIL_SECONDS = 8
+PC_MIN_ASK_SECONDS = 3
+# The phone gives a Studio line 50 s (STUDIO_RELAY_TIMEOUT_MS in tts.js). Studio (45 s), its quick
+# retry and the Kokoro stand-in (20 s) used to add up to 65 s or more, so the phone had already given
+# up - and marked the whole PC voice down - by the time the stand-in line was ready. Everything the
+# server tries for one Studio line now fits inside this, with room for the trip back.
+STUDIO_LINE_BUDGET_SECONDS = 46
 
 
 def silence_wav(seconds=0.6, rate=16000):
@@ -1046,15 +1064,19 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 info = kokoro_get(wanted_by)
                 if info:
                     kvoice = query.get("kvoice", [voice])[0]
+                    studio = kvoice.startswith("vs_")
+                    line_deadline = (time.time() + STUDIO_LINE_BUDGET_SECONDS) if studio else None
                     # Studio renders slower than Kokoro (and ~25 s for its first line after a restart).
                     audio_data = fetch_kokoro_audio_retry(info, text, kvoice,
-                                                          timeout=45 if kvoice.startswith("vs_") else 20)
+                                                          timeout=45 if studio else 20,
+                                                          deadline=line_deadline)
                     if audio_data:
                         engine_used = "kokoro"
-                    elif kvoice.startswith("vs_"):
+                    elif studio:
                         # The new voice (VoiceStudio) is down but the PC may be up: use Kokoro for
                         # this paragraph. Labelled so the app does not store it under the new voice's key.
-                        audio_data = fetch_kokoro_audio_retry(info, text, "am_michael")
+                        audio_data = fetch_kokoro_audio_retry(info, text, "am_michael",
+                                                              deadline=line_deadline)
                         if audio_data:
                             engine_used = "kokoro-fallback"
                 if engine_used == "kokoro-fallback":
