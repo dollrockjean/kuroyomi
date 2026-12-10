@@ -19,6 +19,11 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import kokoro_server as kserv
 import kokoro_supervisor as ks
 
+try:
+    import numpy as np
+except ImportError:  # the voice runs on the PC; a Mac without numpy skips these
+    np = None
+
 
 class FakeKokoro:
     def __init__(self, fail_with=None):
@@ -46,6 +51,7 @@ def engine_on(kokoro, device):
     return e
 
 
+@unittest.skipIf(np is None, "numpy is not installed")
 class KokoroGpuLoss(unittest.TestCase):
     def test_cublas_failure_moves_to_the_processor_and_still_returns_audio(self):
         e = engine_on(FakeKokoro("CUBLAS failure 1: CUBLAS_STATUS_NOT_INITIALIZED"), "cuda")
