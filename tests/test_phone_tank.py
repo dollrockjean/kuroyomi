@@ -67,6 +67,20 @@ class PhoneTankTests(unittest.TestCase):
         self.assertFalse(r["afterTrim"])
         self.assertEqual(r["afterClear"], 0)
 
+    def test_failed_save_and_lost_connection(self):
+        r = run("storage-faults")
+        self.assertTrue(r["put1"])
+        self.assertFalse(r["putFull"], "a save that failed (storage full) must report failure")
+        self.assertFalse(r["hasAfterFull"], "a clip that was not saved must not be counted as stored")
+        self.assertEqual(r["putFailures"], 1)
+        self.assertEqual(r["gotAfterLost"], 5000, "a dropped connection is reopened and the clip still plays")
+        self.assertTrue(r["hasAfterLost"])
+        self.assertTrue(r["reopened"])
+        self.assertIsNone(r["gotFailed"])
+        self.assertTrue(r["keptAfterFailedRead"], "one failed read must not drop the clip from the list")
+        self.assertIsNone(r["ghost"])
+        self.assertFalse(r["ghostListed"], "a clip that is really gone leaves the list")
+
     def test_stored_clip_plays_without_network(self):
         r = run("tts-hit")
         self.assertTrue(r["url"])

@@ -3057,8 +3057,12 @@ const TTSEngine = {
           while (this._prefetchActive > 0 && alive()) await new Promise(r => setTimeout(r, 200));
           if (!alive()) return false;
           try {
+            const putFailsBefore = tank._putFailures || 0;
             await this.getAudioBlobUrl(text, voice, 1.0, pitch, 1, { tankOnly: true });
-            stored++;
+            // The clip arrived but the phone would not keep it (storage full): stop after a few.
+            if ((tank._putFailures || 0) > putFailsBefore) {
+              if (++failures >= 3) return false;
+            } else stored++;
           } catch (e) {
             if (++failures >= 3) return false;
           }

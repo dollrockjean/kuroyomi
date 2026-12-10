@@ -198,6 +198,49 @@ const DAY = 86400000;
     await A.put('k3', blob, 3);
     await A.clear();
     out.afterClear = A.stats().clips;
+  } else if (scenario === 'storage-faults') {
+    // A failed save is not counted as stored, and a dropped connection (iPhone after a long lock) is
+    // reopened instead of making every stored clip look missing.
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    await A.init();
+    const blob = new Blob([new Uint8Array(5000).fill(1)]);
+    out.put1 = await A.put('k1', blob, 3);
+    // Disk full: every write transaction errors out
+    const realOpen = A._db.transaction;
+    const db = A._db;
+    db.transaction = (n, mode) => {
+      const tx = realOpen(n, mode);
+      if (mode === 'readwrite') setTimeout(() => { tx.oncomplete = null; if (tx.onerror) tx.onerror(); }, 0);
+      return tx;
+    };
+    out.putFull = await A.put('k2', blob, 3);
+    out.hasAfterFull = A.has('k2');
+    out.putFailures = A._putFailures || 0;
+    db.transaction = realOpen;
+    // Connection lost: the old connection throws when a transaction starts, a fresh open works
+    db.transaction = () => { const e = new Error('Connection to Indexed Database server lost'); e.name = 'InvalidStateError'; throw e; };
+    const got = await A.get('k1');
+    out.gotAfterLost = got ? got.size : 0;
+    out.hasAfterLost = A.has('k1');
+    out.reopened = A._db !== null && A._db !== db;
+    // A read that fails outright keeps the clip on the list (it may be readable again later)
+    const db2 = A._db;
+    const real2 = db2.transaction;
+    let throwsLeft = 1;
+    db2.transaction = (n, mode) => {
+      const tx = real2(n, mode);
+      if (throwsLeft-- > 0) setTimeout(() => { tx.oncomplete = null; if (tx.onerror) tx.onerror(); }, 0);
+      return tx;
+    };
+    out.gotFailed = await A.get('k1');
+    out.keptAfterFailedRead = A.has('k1');
+    db2.transaction = real2;
+    // A clip that is really gone leaves the list
+    A._meta.set('ghost', { bytes: 1, seconds: 1, savedAt: Date.now(), playedAt: 0 });
+    out.ghost = await A.get('ghost');
+    out.ghostListed = A.has('ghost');
+    clearTimeout(A._trimTimer);
   } else if (scenario.indexOf('tts-') === 0) {
     const conn = scenario === 'tts-nofill' ? undefined : { type: 'wifi' };
     const env = makeSandbox(conn);
