@@ -119,7 +119,10 @@ VS_PROFILE = {"checked": 0.0, "id": ""}
 GPU_ERROR_RE = re.compile(r"CUDA|CUBLAS|cudnn|out of memory|GPU", re.I)
 # Studio health for /health: the supervisor restarts VoiceStudio when it keeps failing (its CUDA state
 # can stay broken after the card ran out of memory, answering 503 to everything until restarted).
-VS_STATE = {"fails": 0, "last_fail": 0.0, "last_ok": 0.0, "last_error": "", "cool_until": 0.0}
+# "warm" is False until Studio has answered once since this server started or since it last failed: its
+# first answer after a (re)start includes loading the model (~25 s), which is not a reason to rest it.
+VS_STATE = {"fails": 0, "last_fail": 0.0, "last_ok": 0.0, "last_error": "", "cool_until": 0.0,
+            "warm": False}
 # When Studio is slow or failing (a game holding the graphics card), stop asking it for a while and
 # answer at once, so the BYoB server reads that paragraph with Kokoro instead of making the listener
 # wait out its timeout. One sentence slower than VS_SLOW_SECONDS, or any failure, starts the pause.
@@ -196,12 +199,20 @@ def vs_pcm(text, voice):
         VS_STATE["last_fail"] = time.time()
         VS_STATE["last_error"] = ("%s: %s" % (type(exc).__name__, exc))[:200]
         VS_STATE["cool_until"] = time.time() + VS_COOLDOWN_SECONDS
+        VS_STATE["warm"] = False
         raise
     VS_STATE["fails"] = 0
     VS_STATE["last_ok"] = time.time()
+    was_warm = VS_STATE.get("warm", True)
+    VS_STATE["warm"] = True
     if time.time() - t0 > VS_SLOW_SECONDS:
-        VS_STATE["cool_until"] = time.time() + VS_COOLDOWN_SECONDS
-        log("Studio took %.1fs for one sentence; resting it for %ds" % (time.time() - t0, VS_COOLDOWN_SECONDS))
+        if was_warm:
+            VS_STATE["cool_until"] = time.time() + VS_COOLDOWN_SECONDS
+            log("Studio took %.1fs for one sentence; resting it for %ds" % (time.time() - t0, VS_COOLDOWN_SECONDS))
+        else:
+            # The first line after a (re)start loads the model: resting Studio for it put the book on
+            # Kokoro for two minutes right after every PC restart that a real line, not warm_studio, hit first
+            log("Studio took %.1fs for its first line (model loading); no rest" % (time.time() - t0))
     with wave.open(io.BytesIO(raw)) as w:
         sr, ch, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
         frames = w.readframes(w.getnframes())
