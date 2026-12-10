@@ -192,7 +192,9 @@ const TTSEngine = {
   // when the voice trails off mid-sentence (a comma was too quick to be heard, 2026-11-25). An
   // ellipsis with nothing before it is dropped: a lone comma or run of dots is read out loud.
   pauseMarks(text) {
-    const E = '(?:\\.(?:[ \\t]*\\.){2,}|[\\u2026\\u22ef\\u2025])+';
+    // Each run of dots is taken whole (the lookahead), so a long run splits only one way: without it a
+    // table-of-contents dot leader (40+ dots) froze the page for seconds to hours.
+    const E = '(?:\\.(?:[ \\t]*\\.){2,}(?![ \\t]*\\.)|[\\u2026\\u22ef\\u2025])+';
     let t = text.replace(new RegExp('(\\w)\\s*' + E + '(?=[\\s)]*$)', 'g'), '$1.');
     t = t.replace(new RegExp('(\\w)\\s*' + E + '\\s*(?=[A-Z])', 'g'), '$1. ');
     t = t.replace(new RegExp('(\\w)\\s*' + E + '\\s*', 'g'), '$1 — ');

@@ -31,7 +31,9 @@ _SINGLE_CLOSE_AFTER_PUNCT = re.compile(r"(?<=[.,!?…])['’](?=\s|$)")
 _SINGLE_CLOSE_AFTER_WORD = re.compile(r"(?<=\w)['’](?=\s|$|[.,;:!?)])")
 
 # One ellipsis: three or more dots (spaced or not), or the ellipsis characters.
-_ELL = r"(?:\.(?:[ \t]*\.){2,}|[…⋯‥])+"
+# Each run of dots is taken whole (the lookahead), so a long run can only be split one way. Without
+# it, "a" + 40 dots + "x" took seconds and 60+ dots froze the server (table-of-contents dot leaders).
+_ELL = r"(?:\.(?:[ \t]*\.){2,}(?![ \t]*\.)|[…⋯‥])+"
 _ELL_END = re.compile(r"(\w)\s*" + _ELL + r"(?=[\s)]*$)")
 _ELL_BEFORE_SENTENCE = re.compile(r"(\w)\s*" + _ELL + r"\s*(?=[A-Z])")
 _ELL_MID = re.compile(r"(\w)\s*" + _ELL + r"\s*")
