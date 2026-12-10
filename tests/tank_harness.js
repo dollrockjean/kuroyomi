@@ -306,6 +306,16 @@ const DAY = 86400000;
       try { await T.getAudioBlobUrl('Stalled line.', T.selectedVoice, 1.0, 0, 0); out.result = 'resolved'; } catch (e) { out.result = e.name; }
       env.sandbox.setTimeout = realSet;
       out.pendingLeft = T.pendingFetches.size;
+    } else if (scenario === 'tts-novoice') {
+      // The cloud failed and the phone has no voice of its own: pause and say so, never walk on silently.
+      let walked = 0;
+      T.isPlaying = true; T.isPaused = false;
+      T.speakParagraph = () => { walked++; };
+      T.releaseAudioSession = noop; T.cancelDeviceSpeech = noop; T.updateAudioUI = noop;
+      T.speakWithDeviceVoice('Hello there, friend.', 3);
+      await sleep(1300);
+      out.walked = walked;
+      out.paused = T.isPaused;
     } else if (scenario === 'tts-save') {
       T.engineMode = 'kokoro';
       relayEngine = 'kokoro';

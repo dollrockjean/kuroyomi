@@ -2420,8 +2420,10 @@ const TTSEngine = {
       return;
     }
     if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+      // No voice at all: say so and wait. Stepping on a line a second (as before) walked through the
+      // book in silence, highlighting and saving progress as if it had been read.
       console.warn('SpeechSynthesis not supported on this device.');
-      setTimeout(() => this.speakParagraph(index + 1), 1000);
+      if (this.playbackSessionId === sessionId) this.pauseWithReason('No voice is available on this device right now.');
       return;
     }
 

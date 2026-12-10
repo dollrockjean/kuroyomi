@@ -103,6 +103,11 @@ class PhoneTankTests(unittest.TestCase):
         self.assertEqual(r["result"], "AbortError")
         self.assertEqual(r["pendingLeft"], 0)
 
+    def test_no_device_voice_pauses_instead_of_walking_on(self):
+        r = run("tts-novoice")
+        self.assertEqual(r["walked"], 0, "must not step to the next line with nothing read")
+        self.assertTrue(r["paused"])
+
     def test_stored_clip_plays_without_network(self):
         r = run("tts-hit")
         self.assertTrue(r["url"])
