@@ -338,6 +338,14 @@
       return plan.length;
     },
 
+    // Removes one clip (it would not play), so it is fetched again next time.
+    async drop(key) {
+      if (!key || !this._meta.has(key)) return false;
+      this._meta.delete(key);
+      const r = await this._txr('readwrite', (s) => s.delete(key));
+      return r.ok;
+    },
+
     async clear() {
       await this._tx('readwrite', (s) => s.clear());
       this._meta.clear();

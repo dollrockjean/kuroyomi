@@ -224,7 +224,8 @@ self.addEventListener('fetch', (event) => {
       fetch(request).catch(() => {
         return new Response(
           JSON.stringify({ error: 'offline', offline: true, message: 'TTS server unreachable' }),
-          { status: 503, headers: { 'Content-Type': 'application/json' } }
+          // X-BYoB-Offline: the app must not mistake this for a busy server and wait it out
+          { status: 503, headers: { 'Content-Type': 'application/json', 'X-BYoB-Offline': '1' } }
         );
       })
     );
