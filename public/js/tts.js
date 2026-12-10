@@ -1093,7 +1093,7 @@ const TTSEngine = {
           curEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
         if (!this.isPaused && !this.isLoading && this.audioElement && this.audioElement.paused && this.audioElement.src && this.audioElement.src !== window.location.href) {
-          this.audioElement.play().catch(() => {});
+          this.audioElement.play().catch((e) => this.logEvent(`wake play() refused on return: ${e && e.name}`));
         }
       }
     });
@@ -3187,6 +3187,9 @@ const TTSEngine = {
       if (!nextCh) throw new Error('next chapter unavailable');
       for (const text of reader.getSpeakableTexts(nextCh, 3)) {
         if (!this.isPlaying) break;
+        // He changed voice or pitch meanwhile: these clips would never be played, and the new voice must be
+        // allowed to preload this chapter again
+        if (this.selectedVoice !== voice || this.pitch !== pitch) { this._preloadedChapterId = null; break; }
         await this.getAudioBlobUrl(text, voice, 1.0, pitch);
       }
     } catch (e) {
