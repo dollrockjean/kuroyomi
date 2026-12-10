@@ -81,6 +81,28 @@ class PhoneTankTests(unittest.TestCase):
         self.assertIsNone(r["ghost"])
         self.assertFalse(r["ghostListed"], "a clip that is really gone leaves the list")
 
+    def test_playback_waiting_on_a_tank_fill_still_gets_audio(self):
+        r = run("tts-shared")
+        self.assertEqual(r["fill"], "")
+        self.assertTrue(r["playUrl"], "playback must never be handed the tank fill's empty answer")
+
+    def test_in_memory_audio_is_capped(self):
+        r = run("tts-memory")
+        self.assertLessEqual(r["size"], 3)
+        self.assertTrue(r["playingKept"], "the clip playing is never freed")
+
+    def test_offline_service_worker_answer_is_not_waited_out(self):
+        r = run("tts-offline-sw")
+        self.assertEqual(r["relayAsks"], 1, "no busy retries for an offline answer")
+        self.assertLess(r["ms"], 2500)
+        self.assertEqual(r["markedDown"], "offline")
+        self.assertTrue(r["threw"])
+
+    def test_a_stalled_body_times_out(self):
+        r = run("tts-stalled-body")
+        self.assertEqual(r["result"], "AbortError")
+        self.assertEqual(r["pendingLeft"], 0)
+
     def test_stored_clip_plays_without_network(self):
         r = run("tts-hit")
         self.assertTrue(r["url"])

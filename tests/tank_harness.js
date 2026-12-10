@@ -259,6 +259,53 @@ const DAY = 86400000;
       const url = await T.getAudioBlobUrl('Stored line.', T.selectedVoice, 1.0, 0);
       out.url = !!url;
       out.fetched = fetched.slice();
+    } else if (scenario === 'tts-shared') {
+      // A tank fill of a line is in flight when playback asks for the same line: playback gets audio.
+      T.engineMode = 'edge';
+      const realFetch = env.sandbox.fetch;
+      env.sandbox.fetch = (url, o) => sleep(60).then(() => realFetch(url, o));
+      const fill = T.getAudioBlobUrl('Shared line.', T.selectedVoice, 1.0, 0, 1, { tankOnly: true });
+      await sleep(5);
+      const play = await T.getAudioBlobUrl('Shared line.', T.selectedVoice, 1.0, 0);
+      out.fill = await fill;
+      out.playUrl = !!play;
+      env.sandbox.fetch = realFetch;
+    } else if (scenario === 'tts-memory') {
+      // In-memory audio stays capped and the clip playing is never freed.
+      T.engineMode = 'edge';
+      T.BLOB_CACHE_KEEP = 3;
+      const first = await T.getAudioBlobUrl('Memory line 0.', T.selectedVoice, 1.0, 0);
+      T.audioElement.src = first;
+      for (let i = 1; i < 8; i++) await T.getAudioBlobUrl('Memory line ' + i + '.', T.selectedVoice, 1.0, 0);
+      out.size = T.blobCache.size;
+      out.playingKept = Array.from(T.blobCache.values()).indexOf(first) >= 0;
+    } else if (scenario === 'tts-offline-sw') {
+      // The service worker's offline answer is not a busy server: no waiting it out.
+      T.engineMode = 'kokoro';
+      let relayAsks = 0;
+      env.sandbox.fetch = (url) => {
+        if (String(url).indexOf('engine=kokoro') >= 0) relayAsks++;
+        return Promise.resolve({ ok: false, status: 503, headers: { get: (h) => (h === 'X-BYoB-Offline' ? '1' : null) },
+          blob: async () => new Blob([]) });
+      };
+      T.markKokoroDown = (why) => { out.markedDown = why; };
+      const t0 = Date.now();
+      try { await T.getAudioBlobUrl('Offline line.', T.selectedVoice, 1.0, 0, 0); out.threw = false; } catch (e) { out.threw = true; }
+      out.ms = Date.now() - t0;
+      out.relayAsks = relayAsks;
+    } else if (scenario === 'tts-stalled-body') {
+      // Headers arrive, then the body never does: the paragraph gives up at the timeout.
+      T.engineMode = 'edge';
+      env.sandbox.fetch = (url, o) => Promise.resolve({ ok: true, status: 200, headers: { get: () => null },
+        blob: () => new Promise((resolve, reject) => {
+          if (o && o.signal) o.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e); });
+        }) });
+      const realSet = env.sandbox.setTimeout;
+      // run the 35 s Edge timer in 30 ms
+      env.sandbox.setTimeout = (fn, ms) => realSet(fn, ms >= 30000 ? 30 : ms);
+      try { await T.getAudioBlobUrl('Stalled line.', T.selectedVoice, 1.0, 0, 0); out.result = 'resolved'; } catch (e) { out.result = e.name; }
+      env.sandbox.setTimeout = realSet;
+      out.pendingLeft = T.pendingFetches.size;
     } else if (scenario === 'tts-save') {
       T.engineMode = 'kokoro';
       relayEngine = 'kokoro';
