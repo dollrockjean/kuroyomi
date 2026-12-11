@@ -54,19 +54,30 @@ self.addEventListener('message', (event) => {
   }
 });
 
-// Activate: clean up outdated caches and claim clients immediately
+// Activate: clean up outdated caches and claim clients immediately.
+// Only when this build's copy of the app shell really landed: the install above swallows a failed
+// pre-cache (addAll stores nothing if one file fails), and purging then left the phone with no
+// offline copy at all until it was next online. Old caches go on the next good activation.
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys.map((key) => {
-          if (key !== CACHE_NAME) {
-            console.log('[SW] Purging old cache:', key);
-            return caches.delete(key);
-          }
-        })
-      );
-    }).then(() => self.clients.claim())
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.match('/index.html'))
+      .catch(() => null)
+      .then((shell) => {
+        if (!shell) {
+          console.warn('[SW] Pre-cache incomplete; keeping older caches for offline use');
+          return null;
+        }
+        return caches.keys().then((keys) => Promise.all(
+          keys.map((key) => {
+            if (key !== CACHE_NAME) {
+              console.log('[SW] Purging old cache:', key);
+              return caches.delete(key);
+            }
+          })
+        ));
+      })
+      .then(() => self.clients.claim())
   );
 });
 
