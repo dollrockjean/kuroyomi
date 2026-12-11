@@ -1,5 +1,7 @@
 import http.server
 import socketserver
+import socket
+import math
 import os
 import io
 import json
@@ -541,7 +543,34 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
 
     return None
 
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("number out of range")
+    return value
+
+
+def _no_constants(name):
+    raise ValueError("NaN and Infinity are not JSON")
+
+
+def parse_json_body(raw):
+    """Decode a request body to a dict. Bad UTF-8, bad JSON, NaN/Infinity (Python's json accepts them, the browser
+    cannot read them back) and anything that is not an object all become {} so the route answers 400, not a crash."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else (raw or "")
+        body = json.loads(text, parse_float=_finite_float, parse_constant=_no_constants) if text else {}
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
 class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
+    # Without a socket timeout a client that sends fewer body bytes than its Content-Length says (a phone that loses
+    # signal mid-save) pins a worker thread forever; enough of those and the server stops answering. This limits each
+    # single wait on the socket, not the whole request, so a slow but moving upload is not cut off.
+    timeout = 120
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
@@ -1213,11 +1242,12 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"error": "Request body too large"}, status=413)
             return
 
-        post_data = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
         try:
-            body = json.loads(post_data) if post_data else {}
-        except Exception:
-            body = {}
+            post_data = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        except (socket.timeout, OSError):
+            self.close_connection = True
+            return  # the client stopped sending; nobody is left to answer
+        body = parse_json_body(post_data)
         if not isinstance(body, dict):
             body = {}
 
@@ -1440,8 +1470,13 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 client_id = None
             # Devices stamp each save with the time it was made (ms). Using that time, not arrival time, means a save
             # queued offline on the phone cannot overwrite a newer place saved meanwhile on the computer.
-            if client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < (now + 120) * 1000:
+            future_limit_ms = (now + 120) * 1000
+            if client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < future_limit_ms:
                 now = client_ts / 1000.0
+            else:
+                # A stamp outside the window (clock a day ahead, junk like 1e300) must not be stored: every later,
+                # correct save from that device would then look older than it and be dropped for good.
+                client_id = client_ts = None
 
             cur.execute("""
                 INSERT INTO reading_progress (id, user_id, novel_id, volume_id, chapter_id, paragraph_index, scroll_percent, updated_at, client_id, client_ts)
@@ -1457,8 +1492,10 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 WHERE (reading_progress.updated_at IS NULL
                        OR excluded.updated_at >= reading_progress.updated_at)
                   AND NOT COALESCE(excluded.client_id = reading_progress.client_id
-                                   AND excluded.client_ts < reading_progress.client_ts, 0)
-            """, (prog_id, user_id, novel_id, volume_id, chapter_id, paragraph_index, scroll_percent, now, client_id, client_ts))
+                                   AND excluded.client_ts < reading_progress.client_ts
+                                   AND reading_progress.client_ts < ?, 0)
+            """, (prog_id, user_id, novel_id, volume_id, chapter_id, paragraph_index, scroll_percent, now, client_id, client_ts,
+                  future_limit_ms))
             applied = cur.rowcount != 0
             if not applied:
                 cur.execute("SELECT updated_at FROM reading_progress WHERE user_id = ? AND novel_id = ?", (user_id, novel_id))
