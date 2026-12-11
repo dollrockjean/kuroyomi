@@ -215,7 +215,8 @@ class Supervisor:
         py = python_for_server(self.dir)
         out = open(os.path.join(self.dir, "server.log"), "a", encoding="utf-8", errors="replace")
         self.server_proc = subprocess.Popen(
-            [py, script, "--port", str(self.port), "--data", self.dir, "--token", self.token],
+            [py, script, "--port", str(self.port), "--data", self.dir],
+            env=dict(os.environ, KOKORO_TOKEN=self.token),  # key via environment, not the command line (other programs can read that)
             stdout=out, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         log(self.dir, "started kokoro_server (pid %d) with %s" % (self.server_proc.pid, py))
