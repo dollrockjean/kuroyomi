@@ -10,6 +10,11 @@
 const ASSET_VERSION = '57.7';
 const CACHE_NAME = 'byob-v' + ASSET_VERSION;
 
+// How long a general /api GET may take before the app is told "offline". A free host that went to
+// sleep needs 30-60 s to wake; the old 20 s gave up in the middle of that and showed "offline" while
+// the phone was online (2026-12-11 audit). 90 s covers a cold start with margin.
+const API_TIMEOUT_MS = 90000;
+
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
@@ -254,17 +259,17 @@ self.addEventListener('fetch', (event) => {
           );
         }
 
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 20000);
-          const res = await fetch(request, { signal: controller.signal });
-          clearTimeout(timer);
-          return res;
+          return await fetch(request, { signal: controller.signal });
         } catch {
           return new Response(
             JSON.stringify({ error: 'offline', offline: true, message: 'Device is offline' }),
             { status: 503, headers: { 'Content-Type': 'application/json' } }
           );
+        } finally {
+          clearTimeout(timer);
         }
       })()
     );
