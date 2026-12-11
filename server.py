@@ -1473,9 +1473,10 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             future_limit_ms = (now + 120) * 1000
             if client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < future_limit_ms:
                 now = client_ts / 1000.0
-            else:
-                # A stamp outside the window (clock a day ahead, junk like 1e300) must not be stored: every later,
-                # correct save from that device would then look older than it and be dropped for good.
+            elif client_ts is not None and client_ts >= future_limit_ms:
+                # A stamp from the future (clock a day ahead, junk like 1e300) must not be stored: every later,
+                # correct save from that device would then look older than it and be dropped for good. A clock that
+                # runs behind is fine: its stamps still order that device's own saves.
                 client_id = client_ts = None
 
             cur.execute("""
