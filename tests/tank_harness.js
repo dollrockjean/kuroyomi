@@ -198,6 +198,49 @@ const DAY = 86400000;
     await A.put('k3', blob, 3);
     await A.clear();
     out.afterClear = A.stats().clips;
+  } else if (scenario === 'storage-faults') {
+    // A failed save is not counted as stored, and a dropped connection (iPhone after a long lock) is
+    // reopened instead of making every stored clip look missing.
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    await A.init();
+    const blob = new Blob([new Uint8Array(5000).fill(1)]);
+    out.put1 = await A.put('k1', blob, 3);
+    // Disk full: every write transaction errors out
+    const realOpen = A._db.transaction;
+    const db = A._db;
+    db.transaction = (n, mode) => {
+      const tx = realOpen(n, mode);
+      if (mode === 'readwrite') setTimeout(() => { tx.oncomplete = null; if (tx.onerror) tx.onerror(); }, 0);
+      return tx;
+    };
+    out.putFull = await A.put('k2', blob, 3);
+    out.hasAfterFull = A.has('k2');
+    out.putFailures = A._putFailures || 0;
+    db.transaction = realOpen;
+    // Connection lost: the old connection throws when a transaction starts, a fresh open works
+    db.transaction = () => { const e = new Error('Connection to Indexed Database server lost'); e.name = 'InvalidStateError'; throw e; };
+    const got = await A.get('k1');
+    out.gotAfterLost = got ? got.size : 0;
+    out.hasAfterLost = A.has('k1');
+    out.reopened = A._db !== null && A._db !== db;
+    // A read that fails outright keeps the clip on the list (it may be readable again later)
+    const db2 = A._db;
+    const real2 = db2.transaction;
+    let throwsLeft = 1;
+    db2.transaction = (n, mode) => {
+      const tx = real2(n, mode);
+      if (throwsLeft-- > 0) setTimeout(() => { tx.oncomplete = null; if (tx.onerror) tx.onerror(); }, 0);
+      return tx;
+    };
+    out.gotFailed = await A.get('k1');
+    out.keptAfterFailedRead = A.has('k1');
+    db2.transaction = real2;
+    // A clip that is really gone leaves the list
+    A._meta.set('ghost', { bytes: 1, seconds: 1, savedAt: Date.now(), playedAt: 0 });
+    out.ghost = await A.get('ghost');
+    out.ghostListed = A.has('ghost');
+    clearTimeout(A._trimTimer);
   } else if (scenario.indexOf('tts-') === 0) {
     const conn = scenario === 'tts-nofill' ? undefined : { type: 'wifi' };
     const env = makeSandbox(conn);
@@ -216,6 +259,63 @@ const DAY = 86400000;
       const url = await T.getAudioBlobUrl('Stored line.', T.selectedVoice, 1.0, 0);
       out.url = !!url;
       out.fetched = fetched.slice();
+    } else if (scenario === 'tts-shared') {
+      // A tank fill of a line is in flight when playback asks for the same line: playback gets audio.
+      T.engineMode = 'edge';
+      const realFetch = env.sandbox.fetch;
+      env.sandbox.fetch = (url, o) => sleep(60).then(() => realFetch(url, o));
+      const fill = T.getAudioBlobUrl('Shared line.', T.selectedVoice, 1.0, 0, 1, { tankOnly: true });
+      await sleep(5);
+      const play = await T.getAudioBlobUrl('Shared line.', T.selectedVoice, 1.0, 0);
+      out.fill = await fill;
+      out.playUrl = !!play;
+      env.sandbox.fetch = realFetch;
+    } else if (scenario === 'tts-memory') {
+      // In-memory audio stays capped and the clip playing is never freed.
+      T.engineMode = 'edge';
+      T.BLOB_CACHE_KEEP = 3;
+      const first = await T.getAudioBlobUrl('Memory line 0.', T.selectedVoice, 1.0, 0);
+      T.audioElement.src = first;
+      for (let i = 1; i < 8; i++) await T.getAudioBlobUrl('Memory line ' + i + '.', T.selectedVoice, 1.0, 0);
+      out.size = T.blobCache.size;
+      out.playingKept = Array.from(T.blobCache.values()).indexOf(first) >= 0;
+    } else if (scenario === 'tts-offline-sw') {
+      // The service worker's offline answer is not a busy server: no waiting it out.
+      T.engineMode = 'kokoro';
+      let relayAsks = 0;
+      env.sandbox.fetch = (url) => {
+        if (String(url).indexOf('engine=kokoro') >= 0) relayAsks++;
+        return Promise.resolve({ ok: false, status: 503, headers: { get: (h) => (h === 'X-BYoB-Offline' ? '1' : null) },
+          blob: async () => new Blob([]) });
+      };
+      T.markKokoroDown = (why) => { out.markedDown = why; };
+      const t0 = Date.now();
+      try { await T.getAudioBlobUrl('Offline line.', T.selectedVoice, 1.0, 0, 0); out.threw = false; } catch (e) { out.threw = true; }
+      out.ms = Date.now() - t0;
+      out.relayAsks = relayAsks;
+    } else if (scenario === 'tts-stalled-body') {
+      // Headers arrive, then the body never does: the paragraph gives up at the timeout.
+      T.engineMode = 'edge';
+      env.sandbox.fetch = (url, o) => Promise.resolve({ ok: true, status: 200, headers: { get: () => null },
+        blob: () => new Promise((resolve, reject) => {
+          if (o && o.signal) o.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e); });
+        }) });
+      const realSet = env.sandbox.setTimeout;
+      // run the 35 s Edge timer in 30 ms
+      env.sandbox.setTimeout = (fn, ms) => realSet(fn, ms >= 30000 ? 30 : ms);
+      try { await T.getAudioBlobUrl('Stalled line.', T.selectedVoice, 1.0, 0, 0); out.result = 'resolved'; } catch (e) { out.result = e.name; }
+      env.sandbox.setTimeout = realSet;
+      out.pendingLeft = T.pendingFetches.size;
+    } else if (scenario === 'tts-novoice') {
+      // The cloud failed and the phone has no voice of its own: pause and say so, never walk on silently.
+      let walked = 0;
+      T.isPlaying = true; T.isPaused = false;
+      T.speakParagraph = () => { walked++; };
+      T.releaseAudioSession = noop; T.cancelDeviceSpeech = noop; T.updateAudioUI = noop;
+      T.speakWithDeviceVoice('Hello there, friend.', 3);
+      await sleep(1300);
+      out.walked = walked;
+      out.paused = T.isPaused;
     } else if (scenario === 'tts-save') {
       T.engineMode = 'kokoro';
       relayEngine = 'kokoro';

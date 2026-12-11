@@ -14,16 +14,20 @@ ALLOWED_TAGS = {
     "li", "a", "img", "ruby", "rt", "rp", "figure", "figcaption", "table", "thead", "tbody", "tr", "td", "th",
 }
 VOID_TAGS = {"br", "hr", "wbr", "img"}
-# Elements whose content must disappear with the tag, not be unwrapped into the page
+# Elements whose content must disappear with the tag, not be unwrapped into the page. Only raw-text/script-like
+# elements: form, button, head, audio, video and canvas are just unwrapped, so an unclosed one cannot eat the chapter.
 DROP_WITH_CONTENT = {
     "script", "style", "iframe", "frame", "frameset", "object", "embed", "noscript", "noembed", "noframes", "template",
-    "svg", "math", "form", "textarea", "select", "button", "title", "head", "applet", "audio", "video", "canvas",
-    "xmp", "plaintext", "listing",
+    "svg", "math", "textarea", "select", "title", "applet", "xmp", "plaintext", "listing",
 }
+# A close tag for one of these, opened before a skip began, proves the skipped element was never closed
+_BLOCK_CLOSE = {"p", "div", "li", "blockquote", "td", "th", "tr", "table", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6"}
 
 _CLASS_OK = re.compile(r"^[A-Za-z0-9_\- ]{1,200}$")
 _ID_OK = re.compile(r"^[A-Za-z0-9_\-:.]{1,100}$")
 _DIGITS = re.compile(r"^[0-9]{1,9}$")
+# A & that does not start a complete entity (AT&T, Q&A) is plain text; HTMLParser would invent a ";" for it
+_BARE_AMP = re.compile(r"&(?!(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});)")
 _ENTITY_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,31}$")
 _CHARREF = re.compile(r"^(?:[0-9]{1,7}|[xX][0-9A-Fa-f]{1,6})$")
 _DATA_IMG = re.compile(r"^data:image/(?:png|jpe?g|gif|webp|avif|bmp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$", re.I)
@@ -85,6 +89,7 @@ class _Sanitizer(HTMLParser):
         self.out = []
         self.stack = []
         self.skip = 0
+        self.skip_depth = 0  # len(stack) when the current skip began
 
     # -- tags
     def handle_starttag(self, tag, attrs):
@@ -96,6 +101,7 @@ class _Sanitizer(HTMLParser):
         if tag in DROP_WITH_CONTENT:
             if tag not in VOID_TAGS:
                 self.skip = 1
+                self.skip_depth = len(self.stack)
             return
         if tag not in ALLOWED_TAGS:
             return  # unwrap: keep the text, lose the element
@@ -117,6 +123,8 @@ class _Sanitizer(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
+        if self.skip and tag in _BLOCK_CLOSE and tag in self.stack[:self.skip_depth]:
+            self.skip = 0  # an enclosing block closed, so the skipped element was never closed: stop swallowing
         if self.skip:
             if tag in DROP_WITH_CONTENT:
                 self.skip -= 1
@@ -163,7 +171,7 @@ def sanitize_html(raw_html):
     if not raw_html:
         return ""
     parser = _Sanitizer()
-    parser.feed(raw_html)
+    parser.feed(_BARE_AMP.sub("&amp;", raw_html))
     parser.close()
     while parser.stack:  # close anything left open so it cannot swallow the surrounding page
         parser.out.append(f"</{parser.stack.pop()}>")

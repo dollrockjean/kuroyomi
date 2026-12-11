@@ -7,8 +7,13 @@
 // unchanged address keeps being read from the old copy. (2026-11-24: a fixed tts.js sat unused
 // on the phone for exactly this reason, and the phone kept saying the PC voice was unreachable.)
 // Forgetting the bump is no longer fatal - see the revalidate below - but it costs a reload.
-const ASSET_VERSION = '57.6';
+const ASSET_VERSION = '57.7';
 const CACHE_NAME = 'byob-v' + ASSET_VERSION;
+
+// How long a general /api GET may take before the app is told "offline". A free host that went to
+// sleep needs 30-60 s to wake; the old 20 s gave up in the middle of that and showed "offline" while
+// the phone was online (2026-12-11 audit). 90 s covers a cold start with margin.
+const API_TIMEOUT_MS = 90000;
 
 const PRECACHE_ASSETS = [
   '/',
@@ -54,19 +59,30 @@ self.addEventListener('message', (event) => {
   }
 });
 
-// Activate: clean up outdated caches and claim clients immediately
+// Activate: clean up outdated caches and claim clients immediately.
+// Only when this build's copy of the app shell really landed: the install above swallows a failed
+// pre-cache (addAll stores nothing if one file fails), and purging then left the phone with no
+// offline copy at all until it was next online. Old caches go on the next good activation.
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys.map((key) => {
-          if (key !== CACHE_NAME) {
-            console.log('[SW] Purging old cache:', key);
-            return caches.delete(key);
-          }
-        })
-      );
-    }).then(() => self.clients.claim())
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.match('/index.html'))
+      .catch(() => null)
+      .then((shell) => {
+        if (!shell) {
+          console.warn('[SW] Pre-cache incomplete; keeping older caches for offline use');
+          return null;
+        }
+        return caches.keys().then((keys) => Promise.all(
+          keys.map((key) => {
+            if (key !== CACHE_NAME) {
+              console.log('[SW] Purging old cache:', key);
+              return caches.delete(key);
+            }
+          })
+        ));
+      })
+      .then(() => self.clients.claim())
   );
 });
 
@@ -224,7 +240,8 @@ self.addEventListener('fetch', (event) => {
       fetch(request).catch(() => {
         return new Response(
           JSON.stringify({ error: 'offline', offline: true, message: 'TTS server unreachable' }),
-          { status: 503, headers: { 'Content-Type': 'application/json' } }
+          // X-BYoB-Offline: the app must not mistake this for a busy server and wait it out
+          { status: 503, headers: { 'Content-Type': 'application/json', 'X-BYoB-Offline': '1' } }
         );
       })
     );
@@ -242,17 +259,17 @@ self.addEventListener('fetch', (event) => {
           );
         }
 
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 20000);
-          const res = await fetch(request, { signal: controller.signal });
-          clearTimeout(timer);
-          return res;
+          return await fetch(request, { signal: controller.signal });
         } catch {
           return new Response(
             JSON.stringify({ error: 'offline', offline: true, message: 'Device is offline' }),
             { status: 503, headers: { 'Content-Type': 'application/json' } }
           );
+        } finally {
+          clearTimeout(timer);
         }
       })()
     );

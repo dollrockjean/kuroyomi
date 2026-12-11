@@ -392,7 +392,9 @@ def export_backup_data(user_id: str, novel_id: str = None):
     progress = []
     if user_id:
         cur.execute("SELECT * FROM reading_progress WHERE user_id = ?", (user_id,))
-        progress = [dict(r) for r in cur.fetchall()]
+        # A one-book backup carries only that book's position: the others point at novels the file does not hold,
+        # and restoring them failed the whole restore on a foreign key.
+        progress = [dict(r) for r in cur.fetchall() if not novel_id or r["novel_id"] in novel_ids]
 
     settings = {}
     sync_key = None
@@ -468,6 +470,9 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
 
     # Map old novel ID -> final novel ID for this user
     novel_id_remap = {}
+    # Backup novels folded into a same-titled book the account already has. Their volumes and chapters are matched
+    # to what is there instead of being inserted again, or every restore added another copy of the whole book.
+    merged_into_existing = set()
 
     for n in novels:
         n_id = n.get("id", "")
@@ -478,6 +483,7 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
         # If novel with identical title already exists for this user, reuse existing novel ID
         if n_title.lower() in existing_novels and existing_novels[n_title.lower()] != n_id:
             novel_id_remap[n_id] = existing_novels[n_title.lower()]
+            merged_into_existing.add(n_id)
             continue
 
         # Check if n_id is currently owned by another user in database
@@ -490,17 +496,32 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
         else:
             novel_id_remap[n_id] = target_nid
 
+        # Update in place. INSERT OR REPLACE deleted the old row first, and the cascade took every chapter, volume and
+        # position with it: chapters added after the backup was made were lost by restoring it.
         cur.execute("""
-            INSERT OR REPLACE INTO novels (id, title, author, description, cover_data, user_id, created_at, updated_at)
+            INSERT INTO novels (id, title, author, description, cover_data, user_id, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET title = excluded.title, author = excluded.author,
+                description = excluded.description, cover_data = excluded.cover_data, user_id = excluded.user_id,
+                created_at = excluded.created_at, updated_at = excluded.updated_at
         """, (target_nid, n_title, n.get("author", "Unknown"), n.get("description", ""), n.get("cover_data"), user_id, n.get("created_at", now), now))
         existing_novels[n_title.lower()] = target_nid
 
+    final_novels = set(novel_id_remap.values())
     volume_id_remap = {}
     for v in volumes:
         orig_nid = v.get("novel_id")
         final_nid = novel_id_remap.get(orig_nid, orig_nid)
         v_id = v.get("id")
+        if final_nid not in final_novels:
+            continue  # its novel was skipped (demo book) or is not in this backup
+        if orig_nid in merged_into_existing:
+            cur.execute("SELECT id FROM volumes WHERE novel_id = ? AND volume_number = ? ORDER BY created_at LIMIT 1",
+                        (final_nid, v.get("volume_number", 1)))
+            same = cur.fetchone()
+            if same:
+                volume_id_remap[v_id] = same["id"]
+                continue
         target_vid = v_id
         cur.execute("SELECT novel_id FROM volumes WHERE id = ?", (v_id,))
         v_row = cur.fetchone()
@@ -509,8 +530,11 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
         volume_id_remap[v_id] = target_vid
 
         cur.execute("""
-            INSERT OR REPLACE INTO volumes (id, novel_id, volume_number, title, file_name, total_chapters, created_at)
+            INSERT INTO volumes (id, novel_id, volume_number, title, file_name, total_chapters, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET novel_id = excluded.novel_id, volume_number = excluded.volume_number,
+                title = excluded.title, file_name = excluded.file_name, total_chapters = excluded.total_chapters,
+                created_at = excluded.created_at
         """, (target_vid, final_nid, v.get("volume_number", 1), v.get("title", ""), v.get("file_name", ""), v.get("total_chapters", 0), v.get("created_at", now)))
 
     chapter_id_remap = {}
@@ -520,6 +544,19 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
         orig_vid = c.get("volume_id")
         final_vid = volume_id_remap.get(orig_vid, orig_vid)
         c_id = c.get("id")
+        if final_nid not in final_novels:
+            continue  # its novel was not restored; inserting it would fail the whole restore
+        if orig_vid and orig_vid not in volume_id_remap:
+            cur.execute("SELECT 1 FROM volumes WHERE id = ? AND novel_id = ?", (orig_vid, final_nid))
+            if not cur.fetchone():
+                continue  # points at a volume that is neither in the backup nor on the server
+        if orig_nid in merged_into_existing:
+            cur.execute("SELECT id FROM chapters WHERE novel_id = ? AND global_index = ? AND title = ? LIMIT 1",
+                        (final_nid, c.get("global_index", 1), c.get("title", "")))
+            same = cur.fetchone()
+            if same:
+                chapter_id_remap[c_id] = same["id"]
+                continue
         target_cid = c_id
         cur.execute("SELECT novel_id FROM chapters WHERE id = ?", (c_id,))
         c_row = cur.fetchone()
@@ -528,8 +565,11 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
         chapter_id_remap[c_id] = target_cid
 
         cur.execute("""
-            INSERT OR REPLACE INTO chapters (id, novel_id, volume_id, chapter_index, global_index, title, content_html, word_count)
+            INSERT INTO chapters (id, novel_id, volume_id, chapter_index, global_index, title, content_html, word_count)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET novel_id = excluded.novel_id, volume_id = excluded.volume_id,
+                chapter_index = excluded.chapter_index, global_index = excluded.global_index, title = excluded.title,
+                content_html = excluded.content_html, word_count = excluded.word_count
         """, (target_cid, final_nid, final_vid, c.get("chapter_index", 1), c.get("global_index", 1), c.get("title", ""), sanitize_html(c.get("content_html", "")), c.get("word_count", 0)))
 
     for p in progress_list:
@@ -539,6 +579,11 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
         final_vid = volume_id_remap.get(orig_vid, orig_vid)
         orig_cid = p.get("chapter_id", "")
         final_cid = chapter_id_remap.get(orig_cid, orig_cid)
+        # A position for a novel this restore did not bring in and the account does not own would fail the foreign
+        # key and abort the whole restore (one-book backups used to carry every book's position).
+        cur.execute("SELECT 1 FROM novels WHERE id = ? AND user_id = ?", (final_nid, user_id))
+        if not cur.fetchone():
+            continue
 
         # Keep the time the position was really saved. Stamping it "now" made an old snapshot (after a free-tier
         # server reset) look newer than the reader's own place, and rolled the book back a chapter or two.

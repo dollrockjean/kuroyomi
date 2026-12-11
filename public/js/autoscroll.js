@@ -30,7 +30,8 @@ const AutoScroll = {
         this.updatePillUI();
         if (this.pauseTimeout) clearTimeout(this.pauseTimeout);
         this.pauseTimeout = setTimeout(() => {
-          if (this.isActive && !this.menuPaused) {
+          // _advancing: the chapter-end handler is still loading the next chapter and will resume the loop itself
+          if (this.isActive && !this.menuPaused && !this._advancing) {
             this.isPaused = false;
             this.lastFrameTime = performance.now();
             this.updatePillUI();
@@ -118,7 +119,7 @@ const AutoScroll = {
   },
 
   loop() {
-    if (!this.isActive || this.isPaused) return;
+    if (!this.isActive || this.isPaused || this._advancing) return;
 
     const now = performance.now();
     const dt = (now - (this.lastFrameTime || now)) / 1000;
@@ -135,25 +136,32 @@ const AutoScroll = {
       // Trigger next chapter
       if (this.onChapterEndCallback) {
         this.isPaused = true;
+        // Set before the timer so neither a second end-of-page frame nor the pause timeout can advance twice
+        this._advancing = true;
         setTimeout(async () => {
-          let next = null;
           try {
-            next = await this.onChapterEndCallback();
-          } catch (e) {
-            console.warn('Auto-scroll could not load the next chapter:', e);
+            let next = null;
+            try {
+              next = await this.onChapterEndCallback();
+            } catch (e) {
+              console.warn('Auto-scroll could not load the next chapter:', e);
+            }
+            if (!this.isActive) return;
+            // Last chapter reached (or load failed): nothing further to scroll into
+            if (!next) {
+              this.stop();
+              return;
+            }
+            if (this.menuPaused) return;
+            // The paused frame ended the animation chain, so it has to be started again once the chapter is in
+            this.isPaused = false;
+            this._advancing = false;
+            this.lastFrameTime = performance.now();
+            if (this.animationId) cancelAnimationFrame(this.animationId);
+            this.loop();
+          } finally {
+            this._advancing = false;
           }
-          if (!this.isActive) return;
-          // Last chapter reached (or load failed): nothing further to scroll into
-          if (!next) {
-            this.stop();
-            return;
-          }
-          if (this.menuPaused) return;
-          // The paused frame ended the animation chain, so it has to be started again once the chapter is in
-          this.isPaused = false;
-          this.lastFrameTime = performance.now();
-          if (this.animationId) cancelAnimationFrame(this.animationId);
-          this.loop();
         }, 800);
       }
     }

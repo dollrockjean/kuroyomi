@@ -192,7 +192,9 @@ const TTSEngine = {
   // when the voice trails off mid-sentence (a comma was too quick to be heard, 2026-11-25). An
   // ellipsis with nothing before it is dropped: a lone comma or run of dots is read out loud.
   pauseMarks(text) {
-    const E = '(?:\\.(?:[ \\t]*\\.){2,}|[\\u2026\\u22ef\\u2025])+';
+    // Each run of dots is taken whole (the lookahead), so a long run splits only one way: without it a
+    // table-of-contents dot leader (40+ dots) froze the page for seconds to hours.
+    const E = '(?:\\.(?:[ \\t]*\\.){2,}(?![ \\t]*\\.)|[\\u2026\\u22ef\\u2025])+';
     let t = text.replace(new RegExp('(\\w)\\s*' + E + '(?=[\\s)]*$)', 'g'), '$1.');
     t = t.replace(new RegExp('(\\w)\\s*' + E + '\\s*(?=[A-Z])', 'g'), '$1. ');
     t = t.replace(new RegExp('(\\w)\\s*' + E + '\\s*', 'g'), '$1 — ');
@@ -935,6 +937,12 @@ const TTSEngine = {
       }
       console.warn('Audio playback error on paragraph', this.currentIndex, e);
       if (!this.isLoading) {
+        // Retrying the same broken clip can never work: drop it (and the joined stream it sat in) so the
+        // retry fetches it again. A second error on the same line also drops the phone's stored copy.
+        const chain = this.activeChain();
+        const again = this._fgRetryIndex === this.currentIndex && (this._fgRetry || 0) >= 1;
+        this.forgetAudioFor(chain ? chain.parts.map(p => p.index) : [this.currentIndex], again);
+        if (chain) this.setChain(null);
         const el = this.paragraphs[this.currentIndex];
         const text = el ? el.innerText.trim() : '';
         if (text && !this.holdInBackgroundInsteadOfDevice(this.currentIndex, 'audio error')
@@ -1085,7 +1093,7 @@ const TTSEngine = {
           curEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
         if (!this.isPaused && !this.isLoading && this.audioElement && this.audioElement.paused && this.audioElement.src && this.audioElement.src !== window.location.href) {
-          this.audioElement.play().catch(() => {});
+          this.audioElement.play().catch((e) => this.logEvent(`wake play() refused on return: ${e && e.name}`));
         }
       }
     });
@@ -1392,7 +1400,7 @@ const TTSEngine = {
 
   setVoice(voiceId) {
     this.selectedVoice = this.englishOnlyVoice(voiceId);
-    this.blobCache.clear(); // Clear cache when voice changes
+    this.clearBlobCache(); // Clear cache when voice changes
     this.pendingFetches.clear();
     this.setDeviceVoiceMode(false); // ALWAYS prioritize selected cloud voice
 
@@ -1435,7 +1443,7 @@ const TTSEngine = {
     if (val !== undefined) {
       this.pitch = parseInt(val, 10) || 0;
     }
-    this.blobCache.clear();
+    this.clearBlobCache();
     this.pendingFetches.clear();
     if (window.ReaderSettings) {
       window.ReaderSettings.tts_pitch = this.pitch;
@@ -1960,6 +1968,48 @@ const TTSEngine = {
     }
   },
 
+  // A 2-hour drive must not keep every paragraph's audio in memory: keep the newest BLOB_CACHE_KEEP and
+  // free the rest, never the one playing or about to play. The phone tank still has them on disk.
+  BLOB_CACHE_KEEP: 200,
+  trimBlobCache() {
+    if (this.blobCache.size <= this.BLOB_CACHE_KEEP) return;
+    const inUse = new Set([this.audioElement && this.audioElement.src, this._handoffUrl]);
+    for (const [key, url] of this.blobCache) {
+      if (this.blobCache.size <= this.BLOB_CACHE_KEEP) break;
+      if (inUse.has(url)) continue;
+      this.blobCache.delete(key);
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 2000);
+    }
+  },
+
+  // Drops every in-memory copy of these paragraphs' audio (and the phone's stored copy when asked), so a
+  // clip that will not play is fetched again instead of being retried as-is until the reader gives up.
+  forgetAudioFor(indices, alsoTank) {
+    const tank = window.AudioTank;
+    for (const i of indices) {
+      const el = this.paragraphs && this.paragraphs[i];
+      const text = el ? el.innerText.trim() : '';
+      if (!text) continue;
+      for (const eng of ['kokoro', 'edge']) {
+        const key = this.cacheKeyFor(text, undefined, undefined, eng);
+        const url = this.blobCache.get(key);
+        if (url) {
+          this.blobCache.delete(key);
+          setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 2000);
+        }
+        this.audioBytes.delete(key);
+        if (alsoTank && tank && typeof tank.drop === 'function') tank.drop(key);
+      }
+    }
+  },
+
+  clearBlobCache() {
+    for (const url of this.blobCache.values()) {
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 2000);
+    }
+    this.blobCache.clear();
+  },
+
   markKokoroDown(why) {
     this._kokoroColdUntil = Date.now() + this.KOKORO_COLD_MS;
     this.engineActive = 'edge';
@@ -1987,7 +2037,11 @@ const TTSEngine = {
       return this.blobCache.get(cacheKey);
     }
     if (this.pendingFetches.has(cacheKey)) {
-      return await this.pendingFetches.get(cacheKey);
+      const shared = await this.pendingFetches.get(cacheKey);
+      // A phone-tank fill of the same line answers '' (the clip went to storage, not memory). A caller
+      // that has to play it carries on below and now finds it on the phone.
+      if (shared || tankOnly) return shared;
+      if (this.blobCache.has(cacheKey)) return this.blobCache.get(cacheKey);
     }
 
     // fromTank: the clip came off the phone, so it is not written back. Only real audio reaches here
@@ -2012,6 +2066,7 @@ const TTSEngine = {
         }
       } catch (e) {}
       this.blobCache.set(key, blobUrl);
+      this.trimBlobCache();
       return blobUrl;
     };
 
@@ -2054,21 +2109,32 @@ const TTSEngine = {
         let busyTries = 0;
         let relayed = null;
         let relayErr = null;
+        let relayTimer = null;
         while (true) {
           while (this._relayActive >= this.KOKORO_RELAY_MAX) await new Promise(r => setTimeout(r, 50));
           this._relayActive++;
           const controller = new AbortController();
+          // The timer stays on until the body has arrived (cleared below): headers followed by a body that
+          // stalls in a dead zone used to hang this paragraph, and the look-ahead slot, for good.
           const timer = setTimeout(() => controller.abort(), relayTimeoutMs);
+          relayTimer = timer;
           let res = null;
           try {
             res = await fetch(rUrl, { signal: controller.signal });
           } catch (err) {
             relayErr = err;
-          } finally {
             clearTimeout(timer);
+          } finally {
             this._relayActive--;
           }
+          if (res && res.headers && res.headers.get && res.headers.get('X-BYoB-Offline')) {
+            // The service worker could not reach the server at all: not a busy server, no waiting.
+            clearTimeout(timer);
+            relayErr = new Error('offline');
+            res = null;
+          }
           if (res && (res.status === 503 || res.status === 429) && busyTries < this.KOKORO_BUSY_RETRIES) {
+            clearTimeout(timer);
             busyTries++;
             const ra = parseFloat((res.headers && res.headers.get && res.headers.get('Retry-After')) || '1');
             const waitMs = Math.min(4000, Math.max(500, (isFinite(ra) ? ra : 1) * 1000) * busyTries);
@@ -2089,6 +2155,7 @@ const TTSEngine = {
             throw e;
           }
           const blob = await res.blob();
+          clearTimeout(relayTimer);
           if (!blob || blob.size < 200) throw new Error('PC voice via server sent nothing');
           const engineHeader = (res.headers && res.headers.get && res.headers.get('X-BYoB-Engine')) || '';
           // 'kokoro-fallback': Studio rested or failed and Kokoro read this one line. Still the PC.
@@ -2112,6 +2179,7 @@ const TTSEngine = {
           this.updateEngineUI();
           return blobUrl;
         } catch (err) {
+          clearTimeout(relayTimer);
           const why = (err && err.name === 'AbortError')
             ? 'relay timeout (' + Math.round(relayTimeoutMs / 1000) + 's)'
             : ((err && err.message) || 'error');
@@ -2149,11 +2217,11 @@ const TTSEngine = {
         const timer = setTimeout(() => controller.abort(), 35000);
         try {
           const res = await fetch(url, { signal: controller.signal });
-          clearTimeout(timer);
           if (!res.ok) {
             throw new Error(`Speech synthesis returned status ${res.status}`);
           }
           const blob = await res.blob();
+          clearTimeout(timer);  // only once the body is in: a stalled body is aborted like a stalled answer
           const blobUrl = await storeBlob(blob, edgeKey);
           this.noteNetworkBack();
           this.pendingFetches.delete(cacheKey);
@@ -2352,8 +2420,10 @@ const TTSEngine = {
       return;
     }
     if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+      // No voice at all: say so and wait. Stepping on a line a second (as before) walked through the
+      // book in silence, highlighting and saving progress as if it had been read.
       console.warn('SpeechSynthesis not supported on this device.');
-      setTimeout(() => this.speakParagraph(index + 1), 1000);
+      if (this.playbackSessionId === sessionId) this.pauseWithReason('No voice is available on this device right now.');
       return;
     }
 
@@ -2504,6 +2574,8 @@ const TTSEngine = {
         // Attempt recovery to selected cloud voice on resume
         this.setDeviceVoiceMode(false);
         this.speakParagraph(this.currentIndex);
+      } else if (this._needsReload) {
+        this.speakParagraph(this.currentIndex);
       } else if (this.audioElement && !this.audioElement.loop && this.audioElement.src && this.audioElement.src !== window.location.href) {
         this.audioElement.play().catch(() => this.speakParagraph(this.currentIndex));
       } else {
@@ -2610,6 +2682,8 @@ const TTSEngine = {
       // Paused state: jump visual selection, update modal & save reading progress without unpausing
       this.playbackSessionId = (this.playbackSessionId || 0) + 1;
       this.currentIndex = clampedIndex;
+      // Resume must start this paragraph, not carry on with the audio that was loaded before the skip
+      this._needsReload = true;
       this.audioElement.pause();
       if ('speechSynthesis' in window) {
         if (this.deviceUtterance) {
@@ -2657,6 +2731,7 @@ const TTSEngine = {
 
   async speakParagraph(index) {
     if (!this.isPlaying || this.isPaused) return;
+    this._needsReload = false;
 
     this.playbackSessionId = (this.playbackSessionId || 0) + 1;
     const sessionId = this.playbackSessionId;
@@ -3057,8 +3132,12 @@ const TTSEngine = {
           while (this._prefetchActive > 0 && alive()) await new Promise(r => setTimeout(r, 200));
           if (!alive()) return false;
           try {
+            const putFailsBefore = tank._putFailures || 0;
             await this.getAudioBlobUrl(text, voice, 1.0, pitch, 1, { tankOnly: true });
-            stored++;
+            // The clip arrived but the phone would not keep it (storage full): stop after a few.
+            if ((tank._putFailures || 0) > putFailsBefore) {
+              if (++failures >= 3) return false;
+            } else stored++;
           } catch (e) {
             if (++failures >= 3) return false;
           }
@@ -3108,6 +3187,9 @@ const TTSEngine = {
       if (!nextCh) throw new Error('next chapter unavailable');
       for (const text of reader.getSpeakableTexts(nextCh, 3)) {
         if (!this.isPlaying) break;
+        // He changed voice or pitch meanwhile: these clips would never be played, and the new voice must be
+        // allowed to preload this chapter again
+        if (this.selectedVoice !== voice || this.pitch !== pitch) { this._preloadedChapterId = null; break; }
         await this.getAudioBlobUrl(text, voice, 1.0, pitch);
       }
     } catch (e) {
@@ -3233,7 +3315,18 @@ const TTSEngine = {
       this.clearHighlight();
       this.clearWordHighlights();
       this.playKeepAliveSilence();
-      await window.Reader.loadChapter(nextId, false, true);
+      const jump = this._chapterJumpGen = (this._chapterJumpGen || 0) + 1;
+      const wasPlaying = this.isPlaying;
+      const reader = window.Reader;
+      const loading = window.Reader.loadChapter(nextId, false, true);
+      const loaded = reader.withTimeout ? await reader.withTimeout(loading, 30000, null) : await loading;
+      if (jump !== this._chapterJumpGen) return;      // a newer chapter jump took over
+      if (wasPlaying && !this.isPlaying) return;      // stopped while it loaded
+      if (!loaded) {
+        if (this.isPlaying) this.pauseWithReason("Couldn't load that chapter.");
+        else if (window.App && typeof window.App.showToast === 'function') window.App.showToast("Couldn't load that chapter.");
+        return;
+      }
       this.refreshParagraphs();
       this.start(0);
       if (wasModalOpen) {
@@ -3251,7 +3344,18 @@ const TTSEngine = {
       this.clearHighlight();
       this.clearWordHighlights();
       this.playKeepAliveSilence();
-      await window.Reader.loadChapter(prevId, false, true, true);
+      const jump = this._chapterJumpGen = (this._chapterJumpGen || 0) + 1;
+      const wasPlaying = this.isPlaying;
+      const reader = window.Reader;
+      const loading = window.Reader.loadChapter(prevId, false, true, true);
+      const loaded = reader.withTimeout ? await reader.withTimeout(loading, 30000, null) : await loading;
+      if (jump !== this._chapterJumpGen) return;      // a newer chapter jump took over
+      if (wasPlaying && !this.isPlaying) return;      // stopped while it loaded
+      if (!loaded) {
+        if (this.isPlaying) this.pauseWithReason("Couldn't load that chapter.");
+        else if (window.App && typeof window.App.showToast === 'function') window.App.showToast("Couldn't load that chapter.");
+        return;
+      }
       this.refreshParagraphs();
       let startAt = 0;
       if (toEnd === true) {
@@ -3724,26 +3828,24 @@ const TTSEngine = {
 
   setupMediaSession() {
     if (!('mediaSession' in navigator)) return;
-    try {
-      navigator.mediaSession.setActionHandler('play', () => {
-        this.mediaPlay();
-        navigator.mediaSession.playbackState = 'playing';
-      });
-      navigator.mediaSession.setActionHandler('pause', () => {
-        this.logEvent('car/lock-screen pause');
-        clearTimeout(this._interruptTimer);
-        this.pause();
-        this.audioElement.pause();
-        navigator.mediaSession.playbackState = 'paused';
-      });
-      navigator.mediaSession.setActionHandler('stop', () => {
-        this.stop();
-      });
-      navigator.mediaSession.setActionHandler('nexttrack', () => this.carSkip(1));
-      navigator.mediaSession.setActionHandler('previoustrack', () => this.carSkip(-1));
-    } catch (e) {
-      console.warn('MediaSession handler error:', e);
-    }
+    // One by one: a phone that refuses one action (older iOS and 'stop') must still get the others,
+    // above all next and previous, which the steering-wheel buttons send.
+    const ms = navigator.mediaSession;
+    const guard = (action, set) => { try { set(); } catch (e) { console.warn('MediaSession handler error:', action, e); } };
+    guard('play', () => ms.setActionHandler('play', () => {
+      this.mediaPlay();
+      ms.playbackState = 'playing';
+    }));
+    guard('pause', () => ms.setActionHandler('pause', () => {
+      this.logEvent('car/lock-screen pause');
+      clearTimeout(this._interruptTimer);
+      this.pause();
+      this.audioElement.pause();
+      ms.playbackState = 'paused';
+    }));
+    guard('stop', () => ms.setActionHandler('stop', () => this.stop()));
+    guard('nexttrack', () => ms.setActionHandler('nexttrack', () => this.carSkip(1)));
+    guard('previoustrack', () => ms.setActionHandler('previoustrack', () => this.carSkip(-1)));
     // With seek handlers set, iPhones (and CarPlay / car Bluetooth) show 15-second skip buttons instead of next and
     // previous track. Clearing them makes the steering-wheel buttons send next/previous, which move a paragraph.
     for (const action of ['seekforward', 'seekbackward', 'seekto']) {

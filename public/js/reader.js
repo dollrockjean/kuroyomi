@@ -634,6 +634,8 @@ const Reader = {
         window.App.cancelPendingSleepResume();
       }
     }
+    // Request token: a slower earlier load must not render over (or be saved after) a newer tap
+    const seq = this._loadSeq = (this._loadSeq || 0) + 1;
     App.showLoading('Loading chapter...');
     try {
       const userId = SyncService.currentUserId || Storage.getUserId() || 'universal_device_mirror';
@@ -644,6 +646,7 @@ const Reader = {
         ch = this.chapterCache.get(chapterId) || null;
         if (!ch && typeof IDB !== 'undefined') {
           const cached = await this.withTimeout(IDB.getCachedChapter(chapterId), 2000);
+          if (seq !== this._loadSeq) return null;
           if (cached && cached.content_html) ch = cached;
         }
       }
@@ -656,6 +659,7 @@ const Reader = {
           const res = await fetch(`/api/chapters/${encodeURIComponent(chapterId)}`, { signal: controller.signal });
           if (res.ok) {
             ch = await res.json();
+            if (seq !== this._loadSeq) { clearTimeout(timer); return null; }
             if (ch && !ch.error && typeof IDB !== 'undefined') {
               IDB.saveCachedChapter(ch);
             }
@@ -672,6 +676,7 @@ const Reader = {
           ch = await this.withTimeout(IDB.getChapter(userId, chapterId), 4000);
         }
       }
+      if (seq !== this._loadSeq) return null;
 
       if (!ch || ch.error) {
         throw new Error('This chapter is not downloaded yet. Connect to the internet to cache it.');
@@ -845,6 +850,8 @@ const Reader = {
       this.renderTOC();
       return this.currentChapter;
     } catch (e) {
+      // A superseded load must not paint the error screen or toast over the newer chapter
+      if (seq !== this._loadSeq) return null;
       App.hideLoading();
       // A failed read-aloud advance keeps the chapter on screen so TTS can retry instead of wiping the page
       if (isTtsAdvance) return null;
@@ -932,6 +939,9 @@ const Reader = {
     const userId = (window.SyncService && SyncService.currentUserId) || (window.Storage && Storage.getUserId());
     if (!userId || userId === 'offline_user' || userId === 'universal_device_mirror') return;
 
+    // Remember what was open: the user may switch books or chapters while the fetch is in flight
+    const novelId = this.currentNovel.id;
+    const chapterId = this.currentChapter.id;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 6000);
@@ -944,6 +954,9 @@ const Reader = {
 
       const data = await res.json();
       if (!data || !data.progress || !data.progress.chapter_id) return;
+      // Stale answer for a book/chapter that is no longer open: writing it would corrupt the new book's progress
+      if (!this.currentNovel || this.currentNovel.id !== novelId) return;
+      if (!this.currentChapter || this.currentChapter.id !== chapterId) return;
 
       const remote = data.progress;
       const remoteTime = (remote.updated_at || 0) * 1000;

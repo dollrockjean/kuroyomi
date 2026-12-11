@@ -367,7 +367,8 @@ const SyncService = {
           this.updateStatus('synced', 'SAVED');
           // Anything parked while the connection was bad can go now (the server drops it if it is stale)
           if (Storage.getOfflineProgressQueue().length > 0) this.flushOfflineQueue();
-          if (data.updated_at) {
+          // applied:false = the server refused this save as stale and returned the winner's time: leave local alone
+          if (data.updated_at && data.applied !== false) {
             // A response for an older save must not roll back local progress the reader has since moved past
             const currentLocal = Storage.getLocalProgress(record.novel_id, record.user_id);
             if (!currentLocal || (this._syncSeq && reqSeq >= this._syncSeq)) {
@@ -398,51 +399,54 @@ const SyncService = {
 
     if (this._flushingQueue) return;
     this._flushingQueue = true;
-    const activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
     let syncedCount = 0;
     const failed = [];
-    for (const record of queue) {
-      try {
-        const uid = record.user_id || activeUid;
-        const res = await fetch('/api/progress', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            user_id: uid,
-            novel_id: record.novel_id,
-            volume_id: record.volume_id || 'vol_default',
-            chapter_id: record.chapter_id,
-            paragraph_index: record.paragraph_index,
-            scroll_percent: record.scroll_percent,
-            client_id: record.client_id,
-            client_ts: record.client_ts
-          })
-        });
-        const data = await res.json();
-        if (!(data && data.success)) {
-          failed.push(record);
-          continue;
-        }
-        {
-          syncedCount++;
-          // A replayed save only refreshes local state if the server took it and nothing newer was saved since
-          if (data.updated_at && data.applied !== false && (record.client_ts || 0) >= (this._lastClientTs || 0)) {
-            Storage.saveLocalProgress(record.novel_id, {
-              volumeId: record.volume_id || 'vol_default',
-              chapterId: record.chapter_id,
-              paragraphIndex: record.paragraph_index,
-              scrollPercent: record.scroll_percent,
-              ...(record.extraMeta || {}),
-              savedAt: Math.round(data.updated_at * 1000)
-            }, uid);
+    try {
+      const activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
+      for (const record of queue) {
+        try {
+          const uid = record.user_id || activeUid;
+          const res = await fetch('/api/progress', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user_id: uid,
+              novel_id: record.novel_id,
+              volume_id: record.volume_id || 'vol_default',
+              chapter_id: record.chapter_id,
+              paragraph_index: record.paragraph_index,
+              scroll_percent: record.scroll_percent,
+              client_id: record.client_id,
+              client_ts: record.client_ts
+            })
+          });
+          const data = await res.json();
+          if (!(data && data.success)) {
+            failed.push(record);
+            continue;
           }
+          {
+            syncedCount++;
+            // A replayed save only refreshes local state if the server took it and nothing newer was saved since
+            if (data.updated_at && data.applied !== false && (record.client_ts || 0) >= (this._lastClientTs || 0)) {
+              Storage.saveLocalProgress(record.novel_id, {
+                volumeId: record.volume_id || 'vol_default',
+                chapterId: record.chapter_id,
+                paragraphIndex: record.paragraph_index,
+                scrollPercent: record.scroll_percent,
+                ...(record.extraMeta || {}),
+                savedAt: Math.round(data.updated_at * 1000)
+              }, uid);
+            }
+          }
+        } catch (e) {
+          console.warn('Error syncing queued offline progress:', e);
+          failed.push(record);
         }
-      } catch (e) {
-        console.warn('Error syncing queued offline progress:', e);
-        failed.push(record);
       }
+    } finally {
+      this._flushingQueue = false; // always reset, or one throw stops every later flush
     }
-    this._flushingQueue = false;
 
     // Only drop what actually reached the server; the rest waits for the next attempt. Saves queued while this
     // flush was running are kept too, newest per novel winning.
