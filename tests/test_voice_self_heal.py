@@ -19,6 +19,11 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import kokoro_server as kserv
 import kokoro_supervisor as ks
 
+try:
+    import numpy as np
+except ImportError:  # the voice runs on the PC; a Mac without numpy skips these
+    np = None
+
 
 class FakeKokoro:
     def __init__(self, fail_with=None):
@@ -46,6 +51,7 @@ def engine_on(kokoro, device):
     return e
 
 
+@unittest.skipIf(np is None, "numpy is not installed")
 class KokoroGpuLoss(unittest.TestCase):
     def test_cublas_failure_moves_to_the_processor_and_still_returns_audio(self):
         e = engine_on(FakeKokoro("CUBLAS failure 1: CUBLAS_STATUS_NOT_INITIALIZED"), "cuda")
@@ -128,6 +134,41 @@ class StudioRests(unittest.TestCase):
                 kserv.vs_pcm("Hello.", "vs_default")
             never.assert_not_called()
 
+    def _slow_ok(self, seconds):
+        import io, wave
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+            w.writeframes(b"\x01\x00" * 2400)
+        clock = [5000.0]
+
+        class Resp:
+            def read(self_inner):
+                clock[0] += seconds
+                return buf.getvalue()
+            def __enter__(self_inner): return self_inner
+            def __exit__(self_inner, *a): return False
+        return clock, Resp()
+
+    def test_slow_first_line_after_start_does_not_rest_studio(self):
+        kserv.VS_STATE.update(warm=False, cool_until=0.0)
+        clock, resp = self._slow_ok(25)
+        with mock.patch.object(kserv.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch("urllib.request.urlopen", return_value=resp), \
+                mock.patch.object(kserv, "vs_profile", return_value=""):
+            kserv.vs_pcm("Hello.", "vs_default")
+        self.assertEqual(kserv.VS_STATE["cool_until"], 0.0)
+        self.assertTrue(kserv.VS_STATE["warm"])
+
+    def test_slow_line_once_warm_still_rests_studio(self):
+        kserv.VS_STATE.update(warm=True, cool_until=0.0)
+        clock, resp = self._slow_ok(25)
+        with mock.patch.object(kserv.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch("urllib.request.urlopen", return_value=resp), \
+                mock.patch.object(kserv, "vs_profile", return_value=""):
+            kserv.vs_pcm("Hello.", "vs_default")
+        self.assertGreater(kserv.VS_STATE["cool_until"], clock[0])
+
     def test_kokoro_defaults_to_the_processor(self):
         src = open(os.path.join(ROOT, "tools", "kokoro_server.py"), encoding="utf-8").read()
         self.assertIn('use_gpu = (args.gpu or os.environ.get("BYOB_KOKORO_GPU") == "1") and not args.cpu', src)
@@ -142,7 +183,8 @@ class StudioWaits(unittest.TestCase):
 
     def test_server_waits_longer_for_studio(self):
         src = open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
-        self.assertIn('timeout=45 if kvoice.startswith("vs_") else 20', src)
+        self.assertIn('timeout=45 if studio else 20', src)
+        self.assertIn('studio = kvoice.startswith("vs_")', src)
 
 
 if __name__ == "__main__":

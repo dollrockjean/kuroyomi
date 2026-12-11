@@ -89,3 +89,28 @@ class TextExpandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class HugeNumbers(unittest.TestCase):
+    """A run of digits too long to say is left as digits, never spelled into a wall of words and never
+    passed whole to int() (Python 3.11+ raises on more than 4300 digits)."""
+
+    def test_long_runs_stay_digits(self):
+        from tools import textexpand as te
+        self.assertEqual(te.expand("9" * 20 + ".5 units"), "9" * 20 + ".5 units")
+        self.assertEqual(te.expand("1" * 5000), "1" * 5000)
+        self.assertEqual(te.expand("1" * 5000 + "th"), "1" * 5000 + "th")
+        self.assertIn("point five", te.expand("12.5 units"))
+
+    def test_int_is_never_given_a_huge_run(self):
+        from unittest import mock
+        from tools import textexpand as te
+        real_int = int
+
+        def guarded(x, *a):
+            if isinstance(x, str) and len(x) > 4300:
+                raise ValueError("Exceeds the limit (4300 digits) for integer string conversion")
+            return real_int(x, *a)
+        with mock.patch.object(te, "int", guarded, create=True):
+            te.expand("pi " + "3" * 5000 + " and " + "7" * 5000 + ".25 and " + "4" * 5000 + "th")
+

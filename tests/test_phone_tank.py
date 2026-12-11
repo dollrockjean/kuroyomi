@@ -67,6 +67,47 @@ class PhoneTankTests(unittest.TestCase):
         self.assertFalse(r["afterTrim"])
         self.assertEqual(r["afterClear"], 0)
 
+    def test_failed_save_and_lost_connection(self):
+        r = run("storage-faults")
+        self.assertTrue(r["put1"])
+        self.assertFalse(r["putFull"], "a save that failed (storage full) must report failure")
+        self.assertFalse(r["hasAfterFull"], "a clip that was not saved must not be counted as stored")
+        self.assertEqual(r["putFailures"], 1)
+        self.assertEqual(r["gotAfterLost"], 5000, "a dropped connection is reopened and the clip still plays")
+        self.assertTrue(r["hasAfterLost"])
+        self.assertTrue(r["reopened"])
+        self.assertIsNone(r["gotFailed"])
+        self.assertTrue(r["keptAfterFailedRead"], "one failed read must not drop the clip from the list")
+        self.assertIsNone(r["ghost"])
+        self.assertFalse(r["ghostListed"], "a clip that is really gone leaves the list")
+
+    def test_playback_waiting_on_a_tank_fill_still_gets_audio(self):
+        r = run("tts-shared")
+        self.assertEqual(r["fill"], "")
+        self.assertTrue(r["playUrl"], "playback must never be handed the tank fill's empty answer")
+
+    def test_in_memory_audio_is_capped(self):
+        r = run("tts-memory")
+        self.assertLessEqual(r["size"], 3)
+        self.assertTrue(r["playingKept"], "the clip playing is never freed")
+
+    def test_offline_service_worker_answer_is_not_waited_out(self):
+        r = run("tts-offline-sw")
+        self.assertEqual(r["relayAsks"], 1, "no busy retries for an offline answer")
+        self.assertLess(r["ms"], 2500)
+        self.assertEqual(r["markedDown"], "offline")
+        self.assertTrue(r["threw"])
+
+    def test_a_stalled_body_times_out(self):
+        r = run("tts-stalled-body")
+        self.assertEqual(r["result"], "AbortError")
+        self.assertEqual(r["pendingLeft"], 0)
+
+    def test_no_device_voice_pauses_instead_of_walking_on(self):
+        r = run("tts-novoice")
+        self.assertEqual(r["walked"], 0, "must not step to the next line with nothing read")
+        self.assertTrue(r["paused"])
+
     def test_stored_clip_plays_without_network(self):
         r = run("tts-hit")
         self.assertTrue(r["url"])

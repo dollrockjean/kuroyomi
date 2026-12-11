@@ -199,7 +199,14 @@
             const db = req.result;
             if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'key' });
           };
-          req.onsuccess = () => { this._db = req.result; resolve(this._db); };
+          req.onsuccess = () => {
+            const db = req.result;
+            this._db = db;
+            // iPhone Safari can drop the connection while the phone is locked ("Connection to Indexed
+            // Database server lost"). Forget it so the next use opens a fresh one.
+            try { db.onclose = () => { if (this._db === db) { this._db = null; this._dbPromise = null; } }; } catch (e) {}
+            resolve(db);
+          };
           req.onerror = () => { this.disabled = true; resolve(null); };
           req.onblocked = () => resolve(null);
         } catch (e) { this.disabled = true; resolve(null); }
@@ -207,20 +214,36 @@
       return this._dbPromise;
     },
 
-    _tx(mode, fn) {
+    // Runs one transaction. Resolves { ok, out }: ok is false when the transaction failed (disk full,
+    // connection lost), so a failure is never mistaken for "not stored". A connection that was dropped
+    // (InvalidStateError when starting a transaction) is reopened once.
+    _txr(mode, fn, retried) {
       return this.openDb().then((db) => new Promise((resolve) => {
-        if (!db) { resolve(null); return; }
+        if (!db) { resolve({ ok: false, out: null }); return; }
+        let tx;
         try {
-          const tx = db.transaction(STORE, mode);
+          tx = db.transaction(STORE, mode);
+        } catch (e) {
+          if (!retried && this._db === db) {
+            this._db = null; this._dbPromise = null;
+            resolve(this._txr(mode, fn, true));
+          } else resolve({ ok: false, out: null });
+          return;
+        }
+        try {
           const store = tx.objectStore(STORE);
-          let out = null;
+          let out;
           const r = fn(store);
           if (r) r.onsuccess = () => { out = r.result; };
-          tx.oncomplete = () => resolve(out);
-          tx.onerror = () => resolve(null);
-          tx.onabort = () => resolve(null);
-        } catch (e) { resolve(null); }
+          tx.oncomplete = () => resolve({ ok: true, out });
+          tx.onerror = () => resolve({ ok: false, out: null });
+          tx.onabort = () => resolve({ ok: false, out: null });
+        } catch (e) { resolve({ ok: false, out: null }); }
       }));
+    },
+
+    _tx(mode, fn) {
+      return this._txr(mode, fn).then((r) => (r.ok && r.out !== undefined ? r.out : null));
     },
 
     // Loads the list of clips (not their audio) once, and trims to the current target.
@@ -250,7 +273,10 @@
     // The stored clip as a Blob, or null. Marks it played-recently so it is the last to go.
     async get(key) {
       if (!key || !this._meta.has(key)) return null;
-      const rec = await this._tx('readonly', (s) => s.get(key));
+      const r = await this._txr('readonly', (s) => s.get(key));
+      // Only a clip that is really gone leaves the list; a failed read (connection lost) keeps it.
+      if (!r.ok) return null;
+      const rec = r.out;
       if (!rec || !rec.blob) { this._meta.delete(key); return null; }
       return rec.blob;
     },
@@ -270,8 +296,16 @@
       if (!key || !blob || blob.size < 200 || this.disabled) return false;
       const now = Date.now();
       const rec = { key, blob, bytes: blob.size, seconds: seconds || 0, savedAt: now, playedAt: 0 };
-      const ok = await this._tx('readwrite', (s) => s.put(rec));
-      if (ok === null && !this._db) return false;
+      const r = await this._txr('readwrite', (s) => s.put(rec));
+      // A failed save (phone storage full) must not be counted as stored, or the fill skips this clip
+      // and the minutes-left count promises audio that is not there. Make room for the next one.
+      if (!r.ok) {
+        this._putFailures = (this._putFailures || 0) + 1;
+        if (!this._trimTimer) {
+          this._trimTimer = setTimeout(() => { this._trimTimer = null; this.trim(); this.updateUI(); }, 5000);
+        }
+        return false;
+      }
       this._meta.set(key, { bytes: rec.bytes, seconds: rec.seconds, savedAt: now, playedAt: 0 });
       if (!this._trimTimer) {
         this._trimTimer = setTimeout(() => { this._trimTimer = null; this.trim(); this.updateUI(); }, 5000);
@@ -298,9 +332,18 @@
     async trim(protect) {
       const plan = this.evictionPlan(this.entries(), this.budgetBytes(), Date.now(), protect);
       if (!plan.length) return 0;
-      await this._tx('readwrite', (s) => { for (const k of plan) s.delete(k); return null; });
+      const r = await this._txr('readwrite', (s) => { for (const k of plan) s.delete(k); return null; });
+      if (!r.ok) return 0;
       for (const k of plan) this._meta.delete(k);
       return plan.length;
+    },
+
+    // Removes one clip (it would not play), so it is fetched again next time.
+    async drop(key) {
+      if (!key || !this._meta.has(key)) return false;
+      this._meta.delete(key);
+      const r = await this._txr('readwrite', (s) => s.delete(key));
+      return r.ok;
     },
 
     async clear() {
