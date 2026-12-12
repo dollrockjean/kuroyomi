@@ -99,6 +99,29 @@ class RelayDeadline(unittest.TestCase):
         self.assertEqual(h.sent_status, 503)
         self.assertLess(total, PHONE_WAIT)
 
+    def test_studio_failing_fast_leaves_edge_the_rest_of_the_deadline(self):
+        # Studio fails after 10 s, the stand-in fails at once: Edge really runs, with what is left.
+        def kokoro(voice, timeout):
+            return (10.0, None) if voice == "vs_x" else (0.0, None)
+
+        h, total, edge_calls, kokoro_calls = self.run_line("vs_x", kokoro, lambda d: (1.0, MP3))
+        self.assertEqual(len(edge_calls), 1, edge_calls)
+        self.assertIsNotNone(edge_calls[0], "Edge was not given a deadline")
+        self.assertGreater(edge_calls[0], server.EDGE_MIN_ASK_SECONDS)
+        self.assertLessEqual(edge_calls[0], server.STUDIO_LINE_BUDGET_SECONDS - 10.0 + 0.01)
+        self.assertEqual(h.sent_status, 200)
+        self.assertLess(total, PHONE_WAIT)
+
+    def test_out_of_time_503_says_so_and_does_not_invite_a_retry(self):
+        def kokoro(voice, timeout):
+            return (43.0, None) if voice == "vs_x" else (0.0, None)
+
+        h, total, edge_calls, kokoro_calls = self.run_line("vs_x", kokoro, lambda d: (35.0, MP3))
+        self.assertEqual(h.sent_status, 503)
+        self.assertEqual(h.sent_headers.get("X-BYoB-Out-Of-Time"), "1")
+        self.assertIn("X-BYoB-Out-Of-Time", h.sent_headers.get("Access-Control-Expose-Headers", ""))
+        self.assertNotIn("Retry-After", h.sent_headers)
+
     def test_the_normal_fast_path_is_unchanged(self):
         h, total, edge_calls, kokoro_calls = self.run_line("vs_x", lambda v, t: (2.0, MP3), lambda d: (35.0, MP3))
         self.assertEqual(h.sent_status, 200)
@@ -111,6 +134,60 @@ class RelayDeadline(unittest.TestCase):
         self.assertEqual(h.sent_status, 200)
         self.assertEqual(edge_calls, [None])
         self.assertEqual(h.sent_headers.get("X-BYoB-Engine"), "edge")
+
+
+class EdgeWaitsHonourTheDeadline(unittest.TestCase):
+    """synthesize_speech with a deadline must not wait past it: neither on a render already in flight
+    for the same line (it used to add 5 s) nor for a free place in the Edge concurrency limit."""
+    TEXT = "A line for the deadline waits."
+
+    def _key(self):
+        import hashlib
+        clean = server.normalize_text_for_narration(self.TEXT)
+        return hashlib.sha256(
+            f"en-US-BrianNeural_{server.normalize_rate('+0%')}_{server.normalize_pitch('+0Hz')}_{clean}".encode("utf-8")).hexdigest()
+
+    def test_waiter_wait_is_capped_at_the_deadline(self):
+        import threading
+        import time as real_time
+        key = self._key()
+        stuck = threading.Event()  # a first request that never finishes
+        with server._IN_FLIGHT_LOCK:
+            server._IN_FLIGHT_TTS[key] = stuck
+        try:
+            t0 = real_time.time()
+            out = server.synthesize_speech(self.TEXT, deadline=real_time.time() + 1.0)
+            spent = real_time.time() - t0
+        finally:
+            with server._IN_FLIGHT_LOCK:
+                server._IN_FLIGHT_TTS.pop(key, None)
+        self.assertIsNone(out)
+        self.assertLess(spent, 3.0)  # old code waited deadline-time + 5 s = about 6 s
+
+    def test_waiting_for_an_edge_slot_is_bounded_by_the_deadline(self):
+        import sys
+        import threading
+        import time as real_time
+        import types
+        calls = []
+
+        class Comm:
+            def __init__(self, *a, **k):
+                calls.append(1)
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"x" * 500}
+
+        full = threading.Semaphore(0)  # every place taken
+        with mock.patch.dict(sys.modules, {"edge_tts": types.SimpleNamespace(Communicate=Comm)}), \
+                mock.patch.object(server, "TTS_CONCURRENCY_SEMAPHORE", full):
+            t0 = real_time.time()
+            out = server.synthesize_speech(self.TEXT + " slot", deadline=real_time.time() + 1.0)
+            spent = real_time.time() - t0
+        self.assertIsNone(out)
+        self.assertEqual(calls, [])
+        self.assertLess(spent, 4.0)
+        self.assertEqual(server._IN_FLIGHT_TTS.get(self._key()), None)
 
 
 if __name__ == "__main__":

@@ -530,6 +530,24 @@ def english_only_voice(voice):
 print(f"[TTS] English-only narration: {'on' if FORCE_ENGLISH_NARRATION else 'off'}")
 
 
+class _TtsSlot:
+    """A place in the Edge concurrency limit. With a deadline, waiting for a place never outlasts it:
+    raises TimeoutError instead, so a busy queue cannot hold a line past what the phone will wait."""
+    def __init__(self, deadline=None):
+        self.deadline = deadline
+
+    def __enter__(self):
+        if self.deadline is None:
+            TTS_CONCURRENCY_SEMAPHORE.acquire()
+        elif not TTS_CONCURRENCY_SEMAPHORE.acquire(timeout=max(0.0, self.deadline - time.time())):
+            raise TimeoutError("no free Edge slot before the deadline")
+        return self
+
+    def __exit__(self, *exc):
+        TTS_CONCURRENCY_SEMAPHORE.release()
+        return False
+
+
 def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz", deadline=None):
     """deadline (a time.time() value) caps the Edge render and its retry so the answer is back in time."""
     clean_text = normalize_text_for_narration(text)
@@ -572,7 +590,11 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz",
     if wait_event is not None:
         # Wait as long as the first try may take (it used to give up after 25 s while the render it
         # waited on was allowed up to 90 s, and the request failed for nothing).
-        wait_event.wait(timeout=timeout_sec + 5.0)
+        # With a deadline the wait ends at the deadline (no extra 5 s on top of it).
+        if deadline is not None:
+            wait_event.wait(timeout=max(0.0, deadline - time.time()))
+        else:
+            wait_event.wait(timeout=timeout_sec + 5.0)
         # The first request hands over what it got on the entry: a plain-pitch retry is not cached
         # under the pitched key, so the cache alone would leave the waiter with nothing.
         return _read_tts_cache(cache_file) or getattr(wait_event, "result", None)
@@ -598,7 +620,7 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz",
                     return b"".join(results)
             return await _synth_single(clean_text, v, r, p)
 
-        with TTS_CONCURRENCY_SEMAPHORE:
+        with _TtsSlot(deadline):
             data = asyncio.run(asyncio.wait_for(_run(voice, norm_rate, norm_pitch), timeout=timeout_sec))
             if data and len(data) > 100:
                 _write_tts_cache(cache_file, data)
@@ -612,7 +634,7 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz",
                 timeout_sec = min(timeout_sec, deadline - time.time())
                 if timeout_sec < EDGE_MIN_ASK_SECONDS:
                     return None
-            with TTS_CONCURRENCY_SEMAPHORE:
+            with _TtsSlot(deadline):
                 data = asyncio.run(asyncio.wait_for(_run(voice, "+0%", "+0Hz"), timeout=timeout_sec))
                 if data and len(data) > 100:
                     # The retry is at the plain rate and pitch: only store it where that is what was asked
@@ -1143,7 +1165,11 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             conn.close()
             if not audio_data:
                 self.send_json({"error": "Neural TTS temporarily busy" if edge_skipped else "Neural TTS unavailable"},
-                               status=503, extra_headers={"Retry-After": "2"} if edge_skipped else None)
+                               status=503,
+                               # Out of time: the phone must not retry (each retry re-runs the whole Studio chain).
+                               extra_headers={"X-BYoB-Out-Of-Time": "1",
+                                              "Access-Control-Expose-Headers": "X-BYoB-Out-Of-Time"}
+                               if edge_skipped else None)
                 return
             self._tts_engine_used = engine_used
             # Never cache an Edge fallback under a ?engine=kokoro URL: Safari would replay Edge for 24h
