@@ -138,6 +138,17 @@ function loadTTS(env, paragraphs) {
   return T;
 }
 
+// Every write transaction on this connection aborts the way a failed save does; errName is what tx.error says
+function breakWrites(db, errName) {
+  const real = db.transaction;
+  db.transaction = (n, mode) => {
+    const tx = real(n, mode);
+    if (mode === 'readwrite') setTimeout(() => { tx.oncomplete = null; tx.error = { name: errName }; if (tx.onabort) tx.onabort(); }, 0);
+    return tx;
+  };
+  return () => { db.transaction = real; };
+}
+
 const out = { scenario };
 const DAY = 86400000;
 
@@ -242,33 +253,48 @@ const DAY = 86400000;
     out.ghostListed = A.has('ghost');
     clearTimeout(A._trimTimer);
   } else if (scenario === 'gap-evict-ahead') {
-    // Ten unplayed clips saved in reading order, room for six: the six nearest lines stay
+    // Four leftovers (another book) saved long ago and six lines of this book about to play; the fill protects its lines
     const env = makeSandbox(null);
     const A = loadTank(env);
     const now = Date.now();
     const e = [];
-    for (let i = 0; i < 10; i++) e.push({ key: 'k' + i, bytes: 100, seconds: 10, savedAt: now - (10 - i) * 1000, playedAt: 0 });
-    out.plan = A.evictionPlan(e, 600, now, new Set());
-  } else if (scenario === 'gap-storage-full') {
-    // Saves keep failing with the database open: the settings row says so, one message, and it clears when a save works
+    for (let i = 0; i < 4; i++) e.push({ key: 'other' + i, bytes: 100, seconds: 10, savedAt: now - 100000 + i * 1000, playedAt: 0 });
+    for (let i = 0; i < 6; i++) e.push({ key: 'mine' + i, bytes: 100, seconds: 10, savedAt: now - 10000 + i * 1000, playedAt: 0 });
+    const mine = new Set(['mine0', 'mine1', 'mine2', 'mine3', 'mine4', 'mine5']);
+    out.leftoversFirst = A.evictionPlan(e, 600, now, mine);
+    // Still over after the leftovers: the protected lines go farthest-ahead first
+    out.thenFarthest = A.evictionPlan(e, 400, now, mine);
+    // Nothing protected: oldest saved leftovers still go before newer clips
+    out.noProtect = A.evictionPlan(e, 600, now, new Set());
+  } else if (scenario === 'gap-trim-protect') {
+    // put()'s timed trim has no argument: it must still keep the lines the running fill protects
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    await A.init();
+    const blob = new Blob([new Uint8Array(5000).fill(1)]);
+    for (let i = 0; i < 4; i++) { await A.put('other' + i, blob, 3); await sleep(3); }
+    for (let i = 0; i < 6; i++) { await A.put('mine' + i, blob, 3); await sleep(3); }
+    clearTimeout(A._trimTimer); A._trimTimer = null;
+    A._protect = new Set(['mine0', 'mine1', 'mine2', 'mine3', 'mine4', 'mine5']);
+    A.target = () => 1;
+    A.bytesPerSecond = () => 5000 * 6;         // room for six clips
+    out.trimmed = await A.trim();
+    out.left = A.entries().map((x) => x.key).sort();
+  } else if (scenario === 'gap-storage-full' || scenario === 'gap-storage-lost') {
+    // gap-storage-full: saves keep failing with QuotaExceededError: the settings row says so, one message, and it
+    // clears when a save works. gap-storage-lost: saves fail because the connection was lost: not "storage full".
     const env = makeSandbox(null);
     const A = loadTank(env);
     const toasts = [];
     env.win.App = { showToast: (m) => toasts.push(m) };
     await A.init();
     const blob = new Blob([new Uint8Array(5000).fill(1)]);
-    const db = A._db;
-    const real = db.transaction;
-    db.transaction = (n, mode) => {
-      const tx = real(n, mode);
-      if (mode === 'readwrite') setTimeout(() => { tx.oncomplete = null; if (tx.onabort) tx.onabort(); }, 0);
-      return tx;
-    };
+    const restore = breakWrites(A._db, scenario === 'gap-storage-full' ? 'QuotaExceededError' : 'UnknownError');
     out.statusBefore = A.statusText();
     for (let i = 0; i < 4; i++) await A.put('full' + i, blob, 3);
     out.statusFull = A.statusText();
     out.toastsFull = toasts.length;
-    db.transaction = real;
+    restore();
     out.putOk = await A.put('fits', blob, 3);
     out.statusAfter = A.statusText();
     clearTimeout(A._trimTimer);
@@ -430,7 +456,13 @@ const DAY = 86400000;
       T.engineMode = 'kokoro';
       relayEngine = 'kokoro';
       await T.getAudioBlobUrl('Made by the PC.', T.selectedVoice, 1.0, 0);
-      out.afterRelay = [T._lowWarned, T._ranOutWarned];
+      out.afterRelay = [T._lowWarned, T._ranOutWarned];      // signal flickered back, but little is stored: stay armed
+      // Later the tank really is built up again (more than the low threshold ready ahead): now the warnings re-arm
+      const realReady = T.readyAheadSeconds;
+      T.readyAheadSeconds = () => A.LOW_SECONDS + 60;
+      await T.getAudioBlobUrl('Made by the PC again.', T.selectedVoice, 1.0, 0);
+      out.afterRefill = [T._lowWarned, T._ranOutWarned];
+      T.readyAheadSeconds = realReady;
       T.engineMode = 'edge';
       env.sandbox.navigator.onLine = false;
       const before = toasts.length;
@@ -441,11 +473,13 @@ const DAY = 86400000;
       T.engineMode = 'edge';
       T.isPlaying = true; T.isPaused = false;
       A.target = () => 30 * 60;
-      const real = A._db.transaction;
-      A._db.transaction = (n, mode) => {
-        const tx = real(n, mode);
-        if (mode === 'readwrite') setTimeout(() => { tx.oncomplete = null; if (tx.onabort) tx.onabort(); }, 0);
-        return tx;
+      breakWrites(A._db, 'QuotaExceededError');
+      // The first clip's save is not awaited (as with a playback fetch of the same line): it counts as stored and fails later
+      const realGet = T.getAudioBlobUrl.bind(T);
+      let asked = 0;
+      T.getAudioBlobUrl = async (text, voice, rate, pitch, retries, opts) => {
+        if (++asked === 1) { A.put(T.cacheKeyFor(text, voice, pitch), new Blob([new Uint8Array(4000).fill(5)]), 2); return ''; }
+        return realGet(text, voice, rate, pitch, retries, opts);
       };
       const rests = [];
       for (let i = 0; i < 6; i++) {
@@ -456,6 +490,21 @@ const DAY = 86400000;
       }
       out.rests = rests;
       clearTimeout(A._trimTimer);
+    } else if (scenario === 'tts-fill-net-rest') {
+      // The network fails (not the storage): the rest stays 2 minutes, and the 'online' event is what ends it
+      T.engineMode = 'edge';
+      T.isPlaying = true; T.isPaused = false;
+      A.target = () => 30 * 60;
+      env.sandbox.fetch = () => Promise.reject(new Error('network down'));
+      const rests = [];
+      for (let i = 0; i < 2; i++) {
+        T._tankFillRestUntil = 0;
+        const t = Date.now();
+        await T.fillTank(0);
+        rests.push(Math.round((T._tankFillRestUntil - t) / 1000));
+      }
+      out.rests = rests;
+      out.restIsNet = T._tankRestIsNet;
     } else if (scenario === 'tts-fill-ready-hang') {
       // The tank never says it is ready: the fill gives up waiting and carries on, and is not stuck "filling" for good
       T.engineMode = 'edge';

@@ -1076,7 +1076,11 @@ const TTSEngine = {
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) this.probeEngines(true);
     });
-    window.addEventListener('online', () => { this.noteNetworkBack(); this.probeEngines(true); });
+    window.addEventListener('online', () => {
+      this.noteNetworkBack();
+      if (this._tankRestIsNet) this._tankFillRestUntil = 0;      // a rest taken for network errors ends with the signal
+      this.probeEngines(true);
+    });
 
     this.audioElement.playsInline = true;
     this.testAudioElement.playsInline = true;
@@ -3129,7 +3133,13 @@ const TTSEngine = {
 
   noteNetworkBack() {
     this._netFailAt = 0;
-    if (this._lowWarned || this._ranOutWarned) this.logEvent('signal back, read aloud audio refilling');
+    if (!this._lowWarned && !this._ranOutWarned) return;
+    // Patchy signal comes and goes: the warnings only come back once the stored audio is really built up again,
+    // or every flicker of signal would earn another one
+    const tank = window.AudioTank;
+    const enough = tank && tank.LOW_SECONDS ? tank.LOW_SECONDS : 600;
+    if (this.readyAheadSeconds() < enough) return;
+    this.logEvent('signal back, read aloud audio refilled');
     this._lowWarned = false;
     this._ranOutWarned = false;
   },
@@ -3200,7 +3210,9 @@ const TTSEngine = {
       && this.selectedVoice === voice && this.pitch === pitch && tank.currentFillMode() === 'full';
     let stored = 0;
     let failures = 0;
+    let storageFails = 0;      // failures that were the phone's storage being full, not the network
     const protect = new Set();
+    tank._protect = protect;   // the tank's own timed trims after each save keep these lines too
     try {
       // A hung tank must not leave _tankFilling set for good (it would block every later fill)
       try { await this.tankWait(tank._ready, this.TANK_READY_TIMEOUT_MS); } catch (e) {}
@@ -3215,9 +3227,11 @@ const TTSEngine = {
           if (!alive()) return false;
           try {
             const putFailsBefore = tank._putFailures || 0;
+            const fullBefore = tank._putFailStreak || 0;
             await this.getAudioBlobUrl(text, voice, 1.0, pitch, 1, { tankOnly: true });
             // The clip arrived but the phone would not keep it (storage full): stop after a few.
             if ((tank._putFailures || 0) > putFailsBefore) {
+              if ((tank._putFailStreak || 0) > fullBefore) storageFails++;
               if (++failures >= 3) return false;
             } else stored++;
           } catch (e) {
@@ -3247,13 +3261,22 @@ const TTSEngine = {
     } finally {
       this._tankFilling = false;
       if (stored) this.logEvent(`phone tank: ${stored} clips stored ahead`);
-      // Storage full: rest twice as long each time (2 min, 4, 8, ... up to 30), until a clip is stored again
-      if (stored) this._tankRestMs = 0;
+      // Storage full: rest twice as long each time (2 min, 4, 8, ... up to 30). It starts over only when no save is
+      // failing any more (a save can still be in flight when a clip is counted as stored). Network errors rest 2 min
+      // and the window's 'online' event ends that rest.
+      if (stored && failures < 3 && !(tank._putFailStreak > 0)) this._tankRestMs = 0;
       if (failures >= 3) {
-        this._tankRestMs = Math.min(1800000, (this._tankRestMs || 60000) * 2);
-        this._tankFillRestUntil = Date.now() + this._tankRestMs;
+        if (storageFails >= 3) {
+          this._tankRestMs = Math.min(1800000, (this._tankRestMs || 60000) * 2);
+          this._tankFillRestUntil = Date.now() + this._tankRestMs;
+          this._tankRestIsNet = false;
+        } else {
+          this._tankFillRestUntil = Date.now() + 120000;
+          this._tankRestIsNet = true;
+        }
       }
       try { await tank.trim(protect); } catch (e) {}
+      tank._protect = null;
       tank.updateUI();
     }
   },

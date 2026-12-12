@@ -69,7 +69,7 @@
     },
 
     // Which clips to delete: anything stale, then the longest-unplayed first until the tank fits.
-    // `protect` holds keys that must stay (the audio just ahead of where he is).
+    // `protect` holds keys that go last (the audio just ahead of where he is); they are never dropped as stale.
     evictionPlan(entries, budgetBytes, now, protect) {
       const keep = protect || new Set();
       const drop = [];
@@ -82,14 +82,16 @@
         else { live.push(e); used += e.bytes || 0; }
       }
       if (used <= budgetBytes) return drop;
-      // Played clips go before unplayed ones (unplayed is audio still ahead of him), oldest first. Among unplayed
-      // clips the newest saved goes first: the fill saves in reading order, so those are the farthest ahead and the
-      // lines he is about to hear stay.
-      const order = live.filter(e => !keep.has(e.key)).sort((a, b) => {
-        const ap = a.playedAt ? 0 : 1, bp = b.playedAt ? 0 : 1;
-        if (ap !== bp) return ap - bp;
-        if (ap === 1) return (b.savedAt || 0) - (a.savedAt || 0);
-        return (a.playedAt || a.savedAt || 0) - (b.playedAt || b.savedAt || 0);
+      // Order of loss: played clips (oldest first), then unplayed clips that are not in `protect` (leftovers from
+      // another book, an old voice or an Edge copy: oldest saved first), and only if the tank is still over, the
+      // protected clips farthest ahead first, so the lines he is about to hear are the last to go.
+      const tier = (e) => (e.playedAt ? 0 : (keep.has(e.key) ? 2 : 1));
+      const order = live.slice().sort((a, b) => {
+        const ta = tier(a), tb = tier(b);
+        if (ta !== tb) return ta - tb;
+        if (ta === 0) return (a.playedAt || a.savedAt || 0) - (b.playedAt || b.savedAt || 0);
+        if (ta === 1) return (a.savedAt || 0) - (b.savedAt || 0);
+        return (b.savedAt || 0) - (a.savedAt || 0);
       });
       for (const e of order) {
         if (used <= budgetBytes) break;
@@ -265,8 +267,10 @@
           const r = fn(store);
           if (r) r.onsuccess = () => { out = r.result; };
           tx.oncomplete = () => resolve({ ok: true, out });
-          tx.onerror = () => resolve({ ok: false, out: null });
-          tx.onabort = () => resolve({ ok: false, out: null });
+          // quota: the phone's storage is full (as opposed to a lost connection after a lock, which is not)
+          const quotaOf = (err) => !!err && (err.name === 'QuotaExceededError' || err.code === 22);
+          tx.onerror = (ev) => resolve({ ok: false, out: null, quota: quotaOf(ev && ev.target && ev.target.error) || quotaOf(tx.error) });
+          tx.onabort = () => resolve({ ok: false, out: null, quota: quotaOf(tx.error) });
         } catch (e) { resolve({ ok: false, out: null }); }
       }));
     },
@@ -331,9 +335,9 @@
       // and the minutes-left count promises audio that is not there. Make room for the next one.
       if (!r.ok) {
         this._putFailures = (this._putFailures || 0) + 1;
-        // Saves that keep failing with the database open mean the phone's storage is full: say so once, and show it
-        // in the settings row until a save works again
-        if (!r.noDb) {
+        // Saves that keep failing with QuotaExceededError mean the phone's storage is full: say so once, and show it
+        // in the settings row until a save works again. Other failures (a connection lost after a lock) do not count.
+        if (r.quota) {
           this._putFailStreak = (this._putFailStreak || 0) + 1;
           if (this._putFailStreak >= 3 && !this._fullNotified) {
             this._fullNotified = true;
@@ -370,8 +374,10 @@
       return this.target() * this.bytesPerSecond(this.entries());
     },
 
+    // `_protect` is the running fill's set of upcoming keys (set by fillTank), so the timed trim after a save
+    // protects them too
     async trim(protect) {
-      const plan = this.evictionPlan(this.entries(), this.budgetBytes(), Date.now(), protect);
+      const plan = this.evictionPlan(this.entries(), this.budgetBytes(), Date.now(), protect || this._protect);
       if (!plan.length) return 0;
       const r = await this._txr('readwrite', (s) => { for (const k of plan) s.delete(k); return null; });
       if (!r.ok) return 0;

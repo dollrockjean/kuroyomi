@@ -29,7 +29,8 @@ class TankGapTests(unittest.TestCase):
         r = run("tts-low-kokoro")
         self.assertEqual(r["firstLow"], 1)
         self.assertEqual(r["warnedBefore"], [True, True])
-        self.assertEqual(r["afterRelay"], [False, False], "a PC voice answer did not re-arm the warnings")
+        self.assertEqual(r["afterRelay"], [True, True], "a flicker of signal re-armed the warnings with little audio stored")
+        self.assertEqual(r["afterRefill"], [False, False], "the warnings did not come back once the tank was built up")
         self.assertEqual(r["secondLow"], 1, "the second dead zone gave no warning")
 
     def test_online_event_re_arms_the_warnings(self):
@@ -49,9 +50,29 @@ class TankGapTests(unittest.TestCase):
         r = run("tts-fill-backoff")
         self.assertEqual(r["rests"], [120, 240, 480, 960, 1800, 1800])
 
-    def test_trim_keeps_the_nearest_unplayed_lines(self):
+    def test_a_storage_error_that_is_not_quota_is_not_called_storage_full(self):
+        r = run("gap-storage-lost")
+        self.assertNotIn("storage full", r["statusFull"].lower(), "a lost connection was reported as full storage")
+        self.assertEqual(r["toastsFull"], 0)
+
+    def test_leftover_clips_go_before_the_lines_about_to_play(self):
         r = run("gap-evict-ahead")
-        self.assertEqual(sorted(r["plan"]), ["k6", "k7", "k8", "k9"], "the lines about to play were evicted first")
+        self.assertEqual(r["leftoversFirst"], ["other0", "other1", "other2", "other3"],
+                         "other books' clips must go before this book's upcoming lines")
+        self.assertEqual(r["thenFarthest"], ["other0", "other1", "other2", "other3", "mine5", "mine4"],
+                         "when still over, the protected lines farthest ahead go first")
+        self.assertEqual(r["noProtect"], ["other0", "other1", "other2", "other3"])
+
+    def test_the_timed_trim_after_a_save_keeps_the_running_fills_lines(self):
+        r = run("gap-trim-protect")
+        self.assertEqual(r["left"], ["mine0", "mine1", "mine2", "mine3", "mine4", "mine5"])
+
+    def test_network_errors_rest_two_minutes_and_are_ended_by_the_online_event(self):
+        r = run("tts-fill-net-rest")
+        self.assertEqual(r["rests"], [120, 120], "network errors escalated the storage rest")
+        self.assertTrue(r["restIsNet"])
+        src = open(os.path.join(PUBLIC, "js", "tts.js"), encoding="utf-8").read()
+        self.assertRegex(src, re.compile(r"_tankRestIsNet\)\s*this\._tankFillRestUntil\s*=\s*0"))
 
     def test_init_finishes_when_the_clip_list_read_aborts(self):
         r = run("gap-init-abort")
