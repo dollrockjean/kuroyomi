@@ -38,6 +38,7 @@ function fakeIndexedDB() {
       put: (v) => op(() => { data.set(v.key, Object.assign({}, v)); return v.key; }),
       delete: (k) => op(() => { data.delete(k); }),
       clear: () => op(() => { data.clear(); }),
+      getAllKeys: () => op(() => Array.from(data.keys())),
       openCursor: () => {
         const req = { result: null, onsuccess: null };
         const vals = Array.from(data.values());
@@ -298,6 +299,34 @@ const DAY = 86400000;
     out.putOk = await A.put('fits', blob, 3);
     out.statusAfter = A.statusText();
     clearTimeout(A._trimTimer);
+  } else if (scenario === 'gap-reconcile') {
+    // The list of clips is made to match the disk: clips Safari cleared leave it, clips it never read in come back
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    await A.init();
+    const blob = new Blob([new Uint8Array(5000).fill(1)]);
+    for (const k of ['k1', 'k2', 'k3']) await A.put(k, blob, 3);
+    await A._tx('readwrite', (s) => s.delete('k1'));       // Safari cleared it
+    A._meta.delete('k3');                                   // the start-up read never saw it
+    out.beforeGhost = A.has('k1');
+    out.beforeMissing = A.has('k3');
+    await A.reconcile();
+    out.ghostGone = !A.has('k1');
+    out.missingAdded = A.has('k3');
+    out.keptK2 = A.has('k2');
+    // init itself: its read of the list aborts, and the keys still bring the clips back
+    A._meta = new Map(); A._ready = null;
+    const real = A._db.transaction;
+    let first = true;
+    A._db.transaction = (n, mode) => {
+      const tx = real(n, mode);
+      if (first && mode === 'readonly') { first = false; setTimeout(() => { tx.oncomplete = null; tx.error = { name: 'UnknownError' }; if (tx.onabort) tx.onabort(); }, 0); }
+      return tx;
+    };
+    await A.init();
+    A._db.transaction = real;
+    out.afterAbortedInit = [A.has('k2'), A.has('k3'), A.has('k1')];
+    clearTimeout(A._trimTimer);
   } else if (scenario === 'gap-open-retry') {
     // The first open of the database fails: the next save tries again instead of the tank staying dead
     const env = makeSandbox(null);
@@ -495,6 +524,18 @@ const DAY = 86400000;
       }
       out.rests = rests;
       clearTimeout(A._trimTimer);
+    } else if (scenario === 'tts-fill-fallback-key') {
+      // Every line is already stored, under the Edge key (the PC fell back when they were made); the PC is the voice now:
+      // the fill must see them as stored, not fetch them all again
+      T.engineMode = 'kokoro';
+      T.isPlaying = true; T.isPaused = false;
+      A.target = () => 30 * 60;
+      for (let i = 0; i < paras.length; i++) {
+        await A.put(T.cacheKeyFor(paras[i], T.selectedVoice, T.pitch, 'edge'), new Blob([new Uint8Array(3000).fill(9)]), 2);
+      }
+      out.keysDiffer = T.cacheKeyFor(paras[1], T.selectedVoice, T.pitch, 'edge') !== T.cacheKeyFor(paras[1], T.selectedVoice, T.pitch);
+      await T.fillTank(0);
+      out.fetched = fetched.length;
     } else if (scenario === 'tts-fill-net-rest') {
       // The network fails (not the storage): the rest stays 2 minutes, and the 'online' event is what ends it
       T.engineMode = 'edge';

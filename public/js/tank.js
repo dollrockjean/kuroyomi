@@ -298,8 +298,26 @@
           tx.onerror = () => resolve();
           tx.onabort = () => resolve();      // an aborted read fires neither of the above
         } catch (e) { resolve(); }
-      })).then(() => this.trim()).then(() => this.updateUI());
+      })).then(() => this.reconcile()).then(() => this.trim()).then(() => this.updateUI());
       return this._ready;
+    },
+
+    // Makes the list of clips match the disk, by keys only (cheap): the list read at start can be partial (the read
+    // errored midway), and Safari can clear stored data behind our back, which would leave has() true for audio
+    // that is gone and make the low-audio warning late. Clips saved while this ran are left alone.
+    async reconcile() {
+      const startedAt = Date.now();
+      let r;
+      try { r = await this._txr('readonly', (s) => s.getAllKeys()); } catch (e) { return; }
+      if (!r || !r.ok || !Array.isArray(r.out)) return;
+      const onDisk = new Set(r.out);
+      for (const [k, m] of Array.from(this._meta)) {
+        if (!onDisk.has(k) && !((m.savedAt || 0) >= startedAt)) this._meta.delete(k);
+      }
+      for (const k of onDisk) {
+        // Sizes are unknown without reading the clip: they count as nothing, and age from now
+        if (!this._meta.has(k)) this._meta.set(k, { bytes: 0, seconds: 0, savedAt: startedAt, playedAt: 0 });
+      }
     },
 
     has(key) { return this._meta.has(key); },
@@ -448,7 +466,13 @@
       if (c && c.addEventListener) c.addEventListener('change', () => this.updateUI());
       if (root.addEventListener) {
         root.addEventListener('pagehide', () => this.flushListen());
-        document.addEventListener('visibilitychange', () => { if (document.hidden) this.flushListen(); });
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) { this.flushListen(); return; }
+          // Back on screen: Safari may have cleared stored data meanwhile (at most once every 30 s)
+          if (Date.now() - (this._reconcileAt || 0) < 30000) return;
+          this._reconcileAt = Date.now();
+          this.reconcile().then(() => this.updateUI());
+        });
       }
       this.updateUI();
     },

@@ -3222,7 +3222,16 @@ const TTSEngine = {
         if (!this.isSpeakable(text)) return true;
         const key = this.cacheKeyFor(text, voice, pitch);
         protect.add(key);
-        if (!tank.has(key) && !this.blobCache.has(key)) {
+        // A line stored under the other engine's key (an Edge copy made when the PC fell back) is stored: do not fetch
+        // it again on every pass
+        let haveAlt = false;
+        if (this.engineMode !== 'edge') {
+          for (const eng of ['edge', 'kokoro']) {
+            const k = this.cacheKeyFor(text, voice, pitch, eng);
+            if (k !== key && tank.has(k)) { haveAlt = true; protect.add(k); }
+          }
+        }
+        if (!haveAlt && !tank.has(key) && !this.blobCache.has(key)) {
           while (this._prefetchActive > 0 && alive()) await new Promise(r => setTimeout(r, 200));
           if (!alive()) return false;
           try {

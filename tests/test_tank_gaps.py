@@ -84,6 +84,20 @@ class TankGapTests(unittest.TestCase):
         self.assertFalse(r["filling"], "the fill stayed marked as running")
         self.assertGreater(r["stored"], 0, "the fill never carried on after giving up the wait")
 
+    def test_the_clip_list_is_made_to_match_the_disk(self):
+        r = run("gap-reconcile")
+        self.assertTrue(r["beforeGhost"])
+        self.assertFalse(r["beforeMissing"])
+        self.assertTrue(r["ghostGone"], "a clip Safari cleared still counted as stored")
+        self.assertTrue(r["missingAdded"], "a clip on disk that the start-up read missed was never listed")
+        self.assertTrue(r["keptK2"])
+        self.assertEqual(r["afterAbortedInit"], [True, True, False], "init did not recover from an aborted list read")
+
+    def test_fill_counts_a_line_stored_under_the_other_engines_key(self):
+        r = run("tts-fill-fallback-key")
+        self.assertTrue(r["keysDiffer"])
+        self.assertEqual(r["fetched"], 0, "lines already stored under the Edge key were fetched again")
+
     def test_a_failed_open_of_the_database_is_tried_again(self):
         r = run("gap-open-retry")
         self.assertFalse(r["first"])
