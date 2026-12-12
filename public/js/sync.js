@@ -573,7 +573,30 @@ const SyncService = {
               client_id: Storage.getClientId(), client_ts: localTs, saved_at: localTs / 1000
             })
           });
-          if (r.ok) pushed++;
+          if (r.ok) {
+            pushed++;
+            const data = await r.json().catch(() => null);
+            const serverTs = data && data.updated_at ? Math.round(data.updated_at * 1000) : 0;
+            // Only touch local state if the reader has not saved something newer while this was in flight
+            const nowLocal = Storage.getLocalProgress(n.id, uid);
+            if (serverTs && (!nowLocal || (nowLocal.savedAt || 0) === localTs)) {
+              if (data.applied === false) {
+                // Refused: the server holds a spot it prefers. Take it (when the state we read still matches it)
+                // and its server-time stamp, so this book is not pushed again at every library open.
+                if (remote && Math.abs(serverTs - remoteTs) <= 1500) {
+                  Storage.saveLocalProgress(n.id, {
+                    ...(local || {}),
+                    volumeId: remote.volume_id, chapterId: remote.chapter_id,
+                    paragraphIndex: remote.paragraph_index || 0, scrollPercent: remote.scroll_percent || 0,
+                    savedAt: serverTs
+                  }, uid);
+                  pulled++; pushed--;
+                }
+              } else {
+                Storage.saveLocalProgress(n.id, { ...(local || {}), savedAt: serverTs }, uid);
+              }
+            }
+          }
         } catch (e) {}
       } else if (remote && remoteTs > localTs + 1500) {
         Storage.saveLocalProgress(n.id, {

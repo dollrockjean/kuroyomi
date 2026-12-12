@@ -194,6 +194,27 @@ const scenarios = {
     return { chapterId: local.chapterId, savedAt: local.savedAt };
   },
 
+  // Library-open reconcile. mode: refused | accepted | newer-remote
+  async 'reconcile'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    let posts = 0;
+    const remoteRow = { novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 7, scroll_percent: 70, updated_at: mode === 'newer-remote' ? 5000 : 2000 };
+    ctx.fetch = async (url) => {
+      if (String(url).includes('/api/sync/state')) return jsonRes({ progress: [remoteRow], novels: [{ id: 'n' }] });
+      posts++;
+      return jsonRes({ success: true, applied: mode === 'accepted', updated_at: mode === 'accepted' ? 4000 : 2000 });
+    };
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: mode === 'newer-remote' ? 1000 : 9000000 }, 'u1');
+    const first = await Sync.reconcileProgress([{ id: 'n' }]);
+    const afterFirst = S.getLocalProgress('n', 'u1');
+    const second = await Sync.reconcileProgress([{ id: 'n' }]);
+    return { first, second, posts, chapterId: afterFirst.chapterId, savedAt: afterFirst.savedAt, paragraphIndex: afterFirst.paragraphIndex };
+  },
+
   // The pause timeout must not resume the loop while the chapter-end handler is still waiting.
   async 'autoscroll-advance'() {
     let callbackCalls = 0;
