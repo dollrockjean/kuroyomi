@@ -349,7 +349,8 @@ const SyncService = {
           paragraph_index: record.paragraph_index,
           scroll_percent: record.scroll_percent,
           client_id: record.client_id,
-          client_ts: record.client_ts
+          client_ts: record.client_ts,
+          client_now: Date.now()
         }),
         keepalive: true
       }).then(res => res.json()).then(data => {
@@ -417,7 +418,8 @@ const SyncService = {
               paragraph_index: record.paragraph_index,
               scroll_percent: record.scroll_percent,
               client_id: record.client_id,
-              client_ts: record.client_ts
+              client_ts: record.client_ts,
+              client_now: Date.now()
             })
           });
           const data = await res.json();
@@ -566,7 +568,7 @@ const SyncService = {
             body: JSON.stringify({
               user_id: uid, novel_id: n.id, volume_id: local.volumeId || 'vol_default', chapter_id: local.chapterId,
               paragraph_index: local.paragraphIndex || 0, scroll_percent: local.scrollPercent || 0,
-              client_id: Storage.getClientId(), client_ts: localTs, saved_at: localTs / 1000
+              client_id: Storage.getClientId(), client_ts: localTs, client_now: Date.now(), saved_at: localTs / 1000
             })
           });
           if (r.ok) pushed++;

@@ -1713,7 +1713,24 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             # Devices stamp each save with the time it was made (ms). Using that time, not arrival time, means a save
             # queued offline on the phone cannot overwrite a newer place saved meanwhile on the computer.
             future_limit_ms = (now + 120) * 1000
-            if client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < future_limit_ms:
+            # Clock skew: a device that sends its own clock at send time (client_now, ms) lets us shift the save's
+            # stamp into server time (server_now - client_now), so a fast or slow clock cannot beat a real newer save,
+            # and a queued old save keeps its true age. Old clients send none and behave as before. Junk is ignored.
+            skew_ms = None
+            try:
+                client_now = float(body["client_now"]) if body.get("client_now") is not None else None
+            except (TypeError, ValueError):
+                client_now = None
+            if (client_now is not None and client_now == client_now and abs(client_now) != float("inf")
+                    and abs(now * 1000 - client_now) < 400 * 86400 * 1000):
+                skew_ms = now * 1000 - client_now
+            if client_ts is not None and skew_ms is not None and client_ts == client_ts and abs(client_ts) != float("inf"):
+                # client_ts stays as the device's own stamp (it only orders that device's saves); updated_at is server time
+                adjusted = client_ts + skew_ms
+                if (now - 45 * 86400) * 1000 < adjusted <= now * 1000:
+                    now = adjusted / 1000.0
+                # otherwise (after its own send time, or over 45 days old): arrival time, as before
+            elif client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < future_limit_ms:
                 now = client_ts / 1000.0
             elif client_ts is not None and client_ts >= future_limit_ms:
                 # A stamp from the future (clock a day ahead, junk like 1e300) must not be stored: every later,
