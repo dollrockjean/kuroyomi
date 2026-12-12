@@ -40,10 +40,16 @@ def info():
 
 class PcDownMemory(unittest.TestCase):
     def setUp(self):
-        server.kokoro_clear_down(USER)
+        self.reset()
 
     def tearDown(self):
+        self.reset()
+
+    @staticmethod
+    def reset():
         server.kokoro_clear_down(USER)
+        with server._KOKORO_LOCK:
+            server._KOKORO_ALIVE.pop(USER, None)
 
     def ask(self, exc, voice="am_michael", timeout=20):
         with mock.patch("urllib.request.urlopen", side_effect=exc):
@@ -53,9 +59,29 @@ class PcDownMemory(unittest.TestCase):
         self.assertIsNone(self.ask(urllib.error.URLError(ConnectionRefusedError("refused"))))
         self.assertTrue(server.kokoro_down_recently(USER))
 
-    def test_plain_kokoro_timeout_marks_down(self):
+    def test_one_plain_kokoro_timeout_alone_does_not_mark_down(self):
         self.assertIsNone(self.ask(socket.timeout("timed out"), timeout=20))
+        self.assertFalse(server.kokoro_down_recently(USER))
+
+    def test_two_plain_kokoro_timeouts_in_a_row_mark_down(self):
+        self.ask(socket.timeout("timed out"), timeout=20)
+        self.ask(socket.timeout("timed out"), timeout=20)
         self.assertTrue(server.kokoro_down_recently(USER))
+
+    def test_timeouts_after_an_http_answer_never_mark_down(self):
+        # Quick Studio 503, then the Kokoro stand-in times out (twice, even): the PC did answer.
+        err = urllib.error.HTTPError("https://pc.example/tts", 503, "Studio resting", {}, None)
+        self.ask(err, voice="vs_x", timeout=38)
+        self.ask(socket.timeout("timed out"), timeout=20)
+        self.ask(socket.timeout("timed out"), timeout=20)
+        self.assertFalse(server.kokoro_down_recently(USER))
+
+    def test_two_timeouts_too_far_apart_do_not_mark_down(self):
+        self.ask(socket.timeout("timed out"), timeout=20)
+        with server._KOKORO_LOCK:
+            server._KOKORO_TIMEOUTS[USER] = time.time() - 120
+        self.ask(socket.timeout("timed out"), timeout=20)
+        self.assertFalse(server.kokoro_down_recently(USER))
 
     def test_503_resting_from_a_live_pc_is_not_down(self):
         err = urllib.error.HTTPError("https://pc.example/tts", 503, "Studio resting", {}, None)

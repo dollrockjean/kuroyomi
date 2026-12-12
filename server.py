@@ -281,10 +281,41 @@ def kokoro_mark_down(user_id):
             _KOKORO_DOWN[user_id] = time.time() + KOKORO_DOWN_SECONDS
 
 
+KOKORO_EVIDENCE_SECONDS = 60
+_KOKORO_TIMEOUTS = {}  # user -> when the first lone timeout happened
+_KOKORO_ALIVE = {}     # user -> when the PC last gave any real HTTP answer
+
+
 def kokoro_clear_down(user_id):
     if user_id:
         with _KOKORO_LOCK:
             _KOKORO_DOWN.pop(user_id, None)
+            _KOKORO_TIMEOUTS.pop(user_id, None)
+
+
+def kokoro_note_alive(user_id):
+    """The PC itself gave an HTTP answer (even "resting"): no timeout may count against it for a while."""
+    if user_id:
+        with _KOKORO_LOCK:
+            _KOKORO_ALIVE[user_id] = time.time()
+            _KOKORO_TIMEOUTS.pop(user_id, None)
+
+
+def kokoro_note_timeout(user_id):
+    """A timeout alone proves little (a PC busy with queued look-ahead lines is slow, not dead). The
+    second one within KOKORO_EVIDENCE_SECONDS, with no HTTP answer in between, marks the PC down."""
+    if not user_id:
+        return
+    now = time.time()
+    with _KOKORO_LOCK:
+        if now - _KOKORO_ALIVE.get(user_id, 0) < KOKORO_EVIDENCE_SECONDS:
+            return
+        first = _KOKORO_TIMEOUTS.get(user_id)
+        if first is not None and now - first < KOKORO_EVIDENCE_SECONDS:
+            _KOKORO_DOWN[user_id] = now + KOKORO_DOWN_SECONDS
+            _KOKORO_TIMEOUTS.pop(user_id, None)
+        else:
+            _KOKORO_TIMEOUTS[user_id] = now
 
 
 def kokoro_down_recently(user_id):
@@ -300,22 +331,26 @@ def kokoro_down_recently(user_id):
         return True
 
 
-def kokoro_failure_means_down(exc, voice, timeout):
-    """True when a failed ask says the PC itself is not answering, False when a live PC said no."""
+def kokoro_failure_kind(exc, voice, timeout):
+    """What a failed ask says: "alive" (the PC answered over HTTP), "dead" (connection refused, DNS or
+    tunnel error), "timeout" (no bytes in a plain Kokoro ask; weak evidence) or "ignore"."""
     import urllib.error as _ue
     if isinstance(exc, _ue.HTTPError):
-        # 503 is the PC saying "resting/busy"; only the tunnel's own "nothing behind me" codes count.
-        return exc.code in (502, 504, 521, 522, 523, 524, 530)
+        # 503 is the PC saying "resting/busy"; only the tunnel's own "nothing behind me" codes are dead.
+        return "dead" if exc.code in (502, 504, 521, 522, 523, 524, 530) else "alive"
     reason = getattr(exc, "reason", None)
     if isinstance(exc, (socket.timeout, TimeoutError)) or isinstance(reason, (socket.timeout, TimeoutError)):
         # A slow Studio line, or a short budget cut off by the line deadline, proves nothing.
-        return timeout >= 15 and not str(voice or "").startswith("vs_")
-    return isinstance(exc, (_ue.URLError, OSError))
+        if timeout >= 15 and not str(voice or "").startswith("vs_"):
+            return "timeout"
+        return "ignore"
+    return "dead" if isinstance(exc, (_ue.URLError, OSError)) else "ignore"
 
 
 def kokoro_set(user_id, info):
     with _KOKORO_LOCK:
         _KOKORO_DOWN.pop(user_id, None)  # a fresh announcement means the PC is back
+        _KOKORO_TIMEOUTS.pop(user_id, None)
         if not info or not info.get("url"):
             _KOKORO_ENGINES.pop(user_id, None)
             return
@@ -375,12 +410,18 @@ def fetch_kokoro_audio(info, text, voice, timeout=20):
             print(f"[TTS] PC voice answered with something that is not audio ({len(data or b'')} bytes)")
             return None
         kokoro_clear_down(info.get("_user"))
+        kokoro_note_alive(info.get("_user"))
         return data
     except Exception as exc:  # noqa: BLE001 - any failure means fall back to Edge
         print(f"[TTS] PC voice unreachable ({type(exc).__name__}): {exc}")
         try:
-            if kokoro_failure_means_down(exc, voice, timeout):
+            kind = kokoro_failure_kind(exc, voice, timeout)
+            if kind == "alive":
+                kokoro_note_alive(info.get("_user"))
+            elif kind == "dead":
                 kokoro_mark_down(info.get("_user"))
+            elif kind == "timeout":
+                kokoro_note_timeout(info.get("_user"))
         except Exception:  # noqa: BLE001 - the memory must never break the fallback
             pass
         return None

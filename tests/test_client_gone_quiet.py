@@ -41,6 +41,7 @@ class ClientGoneQuiet(unittest.TestCase):
         for exc in GONE:
             with self.subTest(exc=exc.__name__):
                 h = handler_for("/health")
+                h.protocol_version = "HTTP/1.1"
                 h.rfile = io.BytesIO(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
                 h.client_address = ("127.0.0.1", 1)
                 with mock.patch.object(server.NovelReaderHandler, "do_GET", side_effect=exc("gone")), \
