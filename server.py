@@ -363,6 +363,10 @@ PC_MIN_ASK_SECONDS = 3
 # up - and marked the whole PC voice down - by the time the stand-in line was ready. Everything the
 # server tries for one Studio line now fits inside this, with room for the trip back.
 STUDIO_LINE_BUDGET_SECONDS = 46
+# Studio's first ask is capped below the whole budget so the Kokoro stand-in keeps a real chance, and
+# the Edge fallback gets only what is left of the same deadline (answer a quick 503 under the minimum).
+STUDIO_FIRST_ASK_SECONDS = 38
+EDGE_MIN_ASK_SECONDS = 5
 
 
 def silence_wav(seconds=0.6, rate=16000):
@@ -526,7 +530,8 @@ def english_only_voice(voice):
 print(f"[TTS] English-only narration: {'on' if FORCE_ENGLISH_NARRATION else 'off'}")
 
 
-def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz"):
+def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz", deadline=None):
+    """deadline (a time.time() value) caps the Edge render and its retry so the answer is back in time."""
     clean_text = normalize_text_for_narration(text)
     if not clean_text:
         return None
@@ -550,6 +555,8 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
     if cached:
         return cached
     timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
+    if deadline is not None:
+        timeout_sec = max(0.5, min(timeout_sec, deadline - time.time()))
 
     # Deduplicate concurrent requests for the exact same paragraph to prevent duplicate WebSockets
     wait_event = None
@@ -596,6 +603,10 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
         print(f"[TTS] Neural TTS synthesis error ({type(e).__name__}) for voice='{voice}' rate='{norm_rate}' pitch='{norm_pitch}': {e}")
         try:
             time.sleep(0.3)
+            if deadline is not None:
+                timeout_sec = min(timeout_sec, deadline - time.time())
+                if timeout_sec < EDGE_MIN_ASK_SECONDS:
+                    return None
             with TTS_CONCURRENCY_SEMAPHORE:
                 data = asyncio.run(asyncio.wait_for(_run(voice, "+0%", "+0Hz"), timeout=timeout_sec))
                 if data and len(data) > 100:
@@ -1088,6 +1099,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             audio_data = None
             engine_used = "edge"
             fallback_reason = ""
+            line_deadline = None
             if query.get("engine", [""])[0] == "kokoro":
                 wanted_by = query.get("user_id", [""])[0]
                 info = kokoro_get(wanted_by)
@@ -1097,7 +1109,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                     line_deadline = (time.time() + STUDIO_LINE_BUDGET_SECONDS) if studio else None
                     # Studio renders slower than Kokoro (and ~25 s for its first line after a restart).
                     audio_data = fetch_kokoro_audio_retry(info, text, kvoice,
-                                                          timeout=45 if studio else 20,
+                                                          timeout=STUDIO_FIRST_ASK_SECONDS if studio else 20,
                                                           deadline=line_deadline)
                     if audio_data:
                         engine_used = "kokoro"
@@ -1114,11 +1126,18 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                     fallback_reason = "PC did not answer" if info else "no PC"
                 kokoro_note(wanted_by, "paragraph asked for the PC",
                             answer=("kokoro" if engine_used == "kokoro" else fallback_reason))
+            edge_skipped = False
             if audio_data is None:
-                audio_data = synthesize_speech(text, voice, rate, pitch)
+                if line_deadline is not None and line_deadline - time.time() < EDGE_MIN_ASK_SECONDS:
+                    # Too little time left for Edge: answer now ("busy" to the phone) rather than
+                    # let it give up at 50 s and mark the whole PC voice down.
+                    edge_skipped = True
+                else:
+                    audio_data = synthesize_speech(text, voice, rate, pitch, deadline=line_deadline)
             conn.close()
             if not audio_data:
-                self.send_json({"error": "Neural TTS unavailable"}, status=503)
+                self.send_json({"error": "Neural TTS temporarily busy" if edge_skipped else "Neural TTS unavailable"},
+                               status=503, extra_headers={"Retry-After": "2"} if edge_skipped else None)
                 return
             self._tts_engine_used = engine_used
             # Never cache an Edge fallback under a ?engine=kokoro URL: Safari would replay Edge for 24h

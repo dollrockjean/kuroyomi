@@ -183,7 +183,10 @@ class StudioWaits(unittest.TestCase):
 
     def test_server_waits_longer_for_studio(self):
         src = open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
-        self.assertIn('timeout=45 if studio else 20', src)
+        # Studio still waits longer than Kokoro (20 s), but its first ask leaves the stand-in room
+        self.assertIn('timeout=STUDIO_FIRST_ASK_SECONDS if studio else 20', src)
+        m = re.search(r"STUDIO_FIRST_ASK_SECONDS = (\d+)", src)
+        self.assertTrue(m and 30 <= int(m.group(1)) < 46)
         self.assertIn('studio = kvoice.startswith("vs_")', src)
 
 
