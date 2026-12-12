@@ -189,8 +189,20 @@
 
     // ---- storage --------------------------------------------------------------------------------
 
+    // Drops a connection that stopped answering (iPhone IndexedDB after a lock can fire neither success nor error),
+    // so the next read opens a fresh one instead of waiting on the hung one for good. The list of clips stays.
+    resetDb() {
+      const old = this._db;
+      this._dbGen = (this._dbGen || 0) + 1;
+      this._db = null;
+      this._dbPromise = null;
+      this._ready = null;
+      if (old) { try { old.close(); } catch (e) {} }
+    },
+
     openDb() {
       if (this._dbPromise) return this._dbPromise;
+      const gen = this._dbGen || 0;
       this._dbPromise = new Promise((resolve) => {
         try {
           if (typeof indexedDB === 'undefined' || !indexedDB) { this.disabled = true; resolve(null); return; }
@@ -201,6 +213,8 @@
           };
           req.onsuccess = () => {
             const db = req.result;
+            // An open that was given up on (resetDb) and answers late must not replace the newer connection
+            if (gen !== (this._dbGen || 0)) { try { db.close(); } catch (e) {} resolve(null); return; }
             this._db = db;
             // iPhone Safari can drop the connection while the phone is locked ("Connection to Indexed
             // Database server lost"). Forget it so the next use opens a fresh one.

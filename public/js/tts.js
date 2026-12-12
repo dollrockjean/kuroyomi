@@ -95,7 +95,7 @@ const TTSEngine = {
   // No single line may hold playback forever, whatever the engine. A line whose audio is not moving
   // (a fetch or a play() that never settles) gets this long; device speech gets its spoken length
   // plus some slack, because iOS can leave speechSynthesis.speaking true with nothing coming out.
-  LINE_STALL_MS: 75000,
+  LINE_STALL_MS: 100000,        // a slow Studio line can take 46 s on the relay and then up to 35 s on Edge
   DEVICE_LINE_SLACK_MS: 10000,
   PARA_GAP_SECONDS: 0.5,             // pause after each paragraph at 1x; the speed setting divides it (PC voices bake it into the audio)
   DEVICE_SPEAK_AFTER_CANCEL_MS: 150, // iOS drops an utterance spoken in the same moment as cancel()
@@ -725,10 +725,14 @@ const TTSEngine = {
           this.logEvent('audio resumed after system pause');
           this._interruptTries = 0;
         }).catch(() => {
+          // This play() may have been aborted by a new paragraph taking the element (AbortError): then all is well
+          if (this.playbackSessionId !== sessionAtPause || !this.isPlaying || this.isPaused || !a.paused) return;
           if (this._interruptTries >= 40) {
             this.logEvent('gave up resuming after system pause');
             this.pauseWithReason('Audio was interrupted.');
-            if (window.AudioTank && typeof window.AudioTank.notify === 'function') {
+            // notify() also shows an in-page banner; pauseWithReason already did that for a visible page, so the
+            // notification is only added for a page nobody is looking at
+            if (document.hidden && window.AudioTank && typeof window.AudioTank.notify === 'function') {
               window.AudioTank.notify('Read aloud paused', 'Audio was interrupted. Open the app and tap play to continue.');
             }
             return;
@@ -2110,18 +2114,23 @@ const TTSEngine = {
       // 0. The phone tank: audio saved earlier, no network at all. A dead zone drops the PC for a
       // moment and turns the next keys into Edge keys, so the PC's own copy is looked for too.
       if (tank) {
-        if (tank._ready) { try { await this.tankWait(tank._ready); } catch (e) {} }
+        // _ready also covers the tank's trim and screen update, so it gets a longer budget than one read
+        if (tank._ready) { try { await this.tankWait(tank._ready, this.TANK_READY_TIMEOUT_MS); } catch (e) {} }
         const tries = [[cacheKey, engine]];
         if (engine === 'edge' && this.engineMode !== 'edge') tries.push([this.cacheKeyFor(text, voiceId, pVal, 'kokoro'), 'kokoro']);
         for (const [key, eng] of tries) {
           if (!tank.has(key)) continue;
-          if (tankOnly) { this.pendingFetches.delete(cacheKey); return ''; }
-          if (this.blobCache.has(key)) { this.pendingFetches.delete(cacheKey); return this.blobCache.get(key); }
-          const saved = await this.tankWait(tank.get(key));      // a read that never answers is a miss
+          if (tankOnly) return '';
+          if (this.blobCache.has(key)) return this.blobCache.get(key);
+          const readStart = Date.now();
+          let saved = await this.tankWait(tank.get(key));      // a read that never answers is a miss
+          // Offline, the phone's copy is the only audio there is: the timeout dropped the hung connection, so try once more
+          if (!saved && navigator.onLine === false && (this._tankTimedOutAt || 0) >= readStart) {
+            saved = await this.tankWait(tank.get(key));
+          }
           if (!saved) continue;
           const blobUrl = await storeBlob(saved, key, true);
           tank.markPlayed(key);
-          this.pendingFetches.delete(cacheKey);
           if (eng !== this.engineActive) { this.engineActive = eng; this.updateEngineUI(); }
           return blobUrl;
         }
@@ -2216,7 +2225,6 @@ const TTSEngine = {
             this._pcFailStreak = (this._pcFailStreak || 0) + 1;
             if (this._pcFailStreak >= this.PC_FAIL_STREAK_MAX) this.markKokoroDown(fb);
           }
-          this.pendingFetches.delete(cacheKey);
           this.updateEngineUI();
           return blobUrl;
         } catch (err) {
@@ -2254,7 +2262,6 @@ const TTSEngine = {
       // 2. Edge through the BYoB server: the one that is always there.
       const edgeKey = this.cacheKeyFor(text, voiceId, pVal, 'edge');
       if (this.blobCache.has(edgeKey)) {
-        this.pendingFetches.delete(cacheKey);
         this.engineActive = 'edge';
         this.updateEngineUI();
         return this.blobCache.get(edgeKey);
@@ -2274,14 +2281,12 @@ const TTSEngine = {
           clearTimeout(timer);  // only once the body is in: a stalled body is aborted like a stalled answer
           const blobUrl = await storeBlob(blob, edgeKey);
           this.noteNetworkBack();
-          this.pendingFetches.delete(cacheKey);
           this.engineActive = 'edge';
           this.updateEngineUI();
           return blobUrl;
         } catch (err) {
           clearTimeout(timer);
           if (attempt === retries) {
-            this.pendingFetches.delete(cacheKey);
             this._netFailAt = Date.now();
             throw err;
           }
@@ -2301,9 +2306,16 @@ const TTSEngine = {
 
   // iOS IndexedDB after a lock can fire neither success nor error: resolve null (a miss) instead of waiting forever
   TANK_READ_TIMEOUT_MS: 2000,
-  tankWait(promise) {
+  TANK_READY_TIMEOUT_MS: 6000,
+  tankWait(promise, ms) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.logEvent('phone tank read timed out, treating it as a miss'); resolve(null); }, this.TANK_READ_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        this.logEvent('phone tank read timed out, treating it as a miss');
+        this._tankTimedOutAt = Date.now();
+        // The hung connection would hang every later read too: drop it so the next one opens a fresh one
+        try { if (window.AudioTank && typeof window.AudioTank.resetDb === 'function') window.AudioTank.resetDb(); } catch (e) {}
+        resolve(null);
+      }, ms || this.TANK_READ_TIMEOUT_MS);
       Promise.resolve(promise).then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
     });
   },
@@ -2926,9 +2938,6 @@ const TTSEngine = {
     this.updateAudioUI();
     this.updateMediaSessionMetadata();
 
-    // Offline too: the line may still be on the phone (a slow tank read at a chapter boundary in a dead zone), and
-    // silent audio is what keeps the phone from suspending the page while it is fetched
-    if (!isCached) this.holdAudioSession();
     if (!isCached && navigator.onLine) {
       this.showAudiobookLoading();
     } else {
@@ -2946,6 +2955,11 @@ const TTSEngine = {
       this.speakWithDeviceVoice(textToSpeak, index);
       return;
     }
+
+    // Offline too: the line may still be on the phone (a slow tank read at a chapter boundary in a dead zone), and
+    // silent audio is what keeps the phone from suspending the page while it is fetched. After the device voice branch
+    // above, which gives the audio session up at once.
+    if (!isCached) this.holdAudioSession();
 
     // ALWAYS prioritize the main voice selected (realistic cloud neural TTS)
     try {

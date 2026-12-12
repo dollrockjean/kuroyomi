@@ -32,7 +32,7 @@ function fakeFetch(url, opts) {
   const text = u.searchParams.get('text');
   fetched.push(text);
   if (scenario === 'cloud-down-asks-again') return Promise.resolve({ ok: false, status: 502, headers: { get: () => null }, blob: async () => new Blob([]) });
-  if ((scenario === 'fetch-hangs' || /^stall-(throttled|timeupdate)$/.test(scenario)) && text.indexOf('Stuck') === 0) {
+  if ((scenario === 'fetch-hangs' || /^stall-(throttled|timeupdate|thaw)$/.test(scenario)) && text.indexOf('Stuck') === 0) {
     return new Promise((_res, rej) => {
       // Only our own abort can end it, and the line timeout must not wait for that
       if (opts && opts.signal) opts.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; rej(e); });
@@ -153,6 +153,12 @@ const paragraphs = {
   'stall-timeupdate': ['Stuck line here.', 'After the stuck line.'],
   'stall-loading-pause': ['Line zero here.', 'Line one here.'],
   'stall-giveup': ['Line zero here.', 'Line one here.'],
+  'stall-giveup-visible': ['Line zero here.', 'Line one here.'],
+  'stall-giveup-aborted': ['Line zero here.', 'Line one here.'],
+  'stall-tank-reset': ['Line zero here.', 'Line one here.'],
+  'stall-tank-ready-slow': ['Line zero here.', 'Line one here.'],
+  'stall-thaw': ['Stuck line here.', 'After the stuck line.'],
+  'stall-moving': ['Line zero here.', 'Line one here.'],
 }[scenario];
 const els = paragraphs.map((t) => ({
   innerText: t, textContent: t,
@@ -180,10 +186,18 @@ const toasts = [];
 const tankNotes = [];
 if (/^stall-/.test(scenario)) {
   win.App = { showToast: (m) => toasts.push(m) };
+  const clip = () => new Blob([new Uint8Array(400).fill(7)]);
   win.AudioTank = {
-    disabled: false, _ready: Promise.resolve(), _putFailures: 0, LOW_SECONDS: 60,
-    has: () => scenario === 'stall-hold-offline' || scenario === 'stall-tank-hangs',
-    get: () => new Promise(noop),            // IndexedDB after a lock: never answers, never errors
+    disabled: false, _putFailures: 0, LOW_SECONDS: 60, resets: 0,
+    // stall-tank-ready-slow: _ready (trim and screen update too) takes a while but the reads are fine
+    _ready: scenario === 'stall-tank-ready-slow' ? new Promise((r) => setTimeout(r, 600)) : Promise.resolve(),
+    has: () => scenario === 'stall-hold-offline' || /^stall-tank-/.test(scenario),
+    get() {
+      if (scenario === 'stall-tank-ready-slow') return Promise.resolve(clip());
+      if (scenario === 'stall-tank-reset' && this.resets > 0) return Promise.resolve(clip());   // a fresh connection answers
+      return new Promise(noop);            // IndexedDB after a lock: never answers, never errors
+    },
+    resetDb() { this.resets++; },
     put: () => Promise.resolve(), markPlayed: noop, recordListen: noop,
     currentFillMode: () => 'off', target: () => 0,
     notify: (title, body) => tankNotes.push(title),
@@ -428,6 +442,54 @@ async function tick(n, ms) {
     out.pending = T.pendingFetches.size;
     out.isLoading = T.isLoading;
     out.playing = !T.audioElement.paused && String(T.audioElement.src).indexOf('blob:') === 0;
+    // A fetch that was replaced by a newer one for the same line must not delete the newer one's entry when it ends
+    const text = 'Overlap line here.';
+    const key = T.cacheKeyFor(text, T.selectedVoice, T.pitch, T.engineForNextFetch());
+    const first = T.getAudioBlobUrl(text, T.selectedVoice, 1.0, T.pitch, 0);
+    await sleep(50);                                  // still inside the tank wait
+    const newer = new Promise(noop);
+    T.pendingFetches.set(key, newer);
+    await first;
+    out.newerSurvives = T.pendingFetches.get(key) === newer;
+  } else if (scenario === 'stall-tank-reset') {
+    // Offline, the tank read hangs: the connection is dropped and the read tried once more, never the network
+    sandbox.navigator.onLine = false;
+    T.TANK_READ_TIMEOUT_MS = 300;
+    T.start(0);
+    await sleep(1500);
+    out.resets = win.AudioTank.resets;
+    out.fetched = fetched;
+    out.playing = !T.audioElement.paused && String(T.audioElement.src).indexOf('blob:') === 0;
+  } else if (scenario === 'stall-tank-ready-slow') {
+    // _ready (which also covers trim and the screen update) is slow but fine: it is not a timed-out read
+    T.TANK_READ_TIMEOUT_MS = 300;
+    T.TANK_READY_TIMEOUT_MS = 3000;
+    T.start(0);
+    await sleep(1500);
+    out.timedOut = events.filter((e) => /tank read timed out/.test(e)).length;
+    out.resets = win.AudioTank.resets;
+    out.fetched = fetched;
+    out.playing = !T.audioElement.paused && String(T.audioElement.src).indexOf('blob:') === 0;
+  } else if (scenario === 'stall-thaw') {
+    // A frozen page thawed an hour later: one tick must not skip the line
+    T.start(0);
+    await sleep(100);
+    skew.ms += 3600000;
+    T.checkHealth();
+    await sleep(50);
+    out.index = T.currentIndex;
+    out.events = events.filter((e) => /timed out/.test(e));
+  } else if (scenario === 'stall-moving') {
+    // A line that is really playing must never be skipped, however far the clock has jumped
+    T.start(0);
+    await sleep(200);
+    for (let i = 0; i < 6; i++) {
+      skew.ms += 60000;
+      await sleep(60);                                // the audio moves between ticks
+      T.checkHealth();
+    }
+    out.index = T.currentIndex;
+    out.events = events.filter((e) => /timed out/.test(e));
   } else if (scenario === 'stall-throttled') {
     // Timers throttled to one a minute: every watchdog tick stands for 60 s of real time
     T.start(0);
@@ -461,18 +523,24 @@ async function tick(n, ms) {
     T.audioElement.loop = true;
     T.audioElement.paused = true;
     T._ignorePauseUntil = 0;
+    const playsBefore = T.audioElement.plays || 0;
     T._onPauseHandler();
     await sleep(500);
+    out.playCalls = (T.audioElement.plays || 0) - playsBefore;
     out.recovery = events.filter((e) => /paused by the system while backgrounded/.test(e)).length;
-  } else if (scenario === 'stall-giveup') {
-    // Forty failed tries to get the audio back: it must pause with a message, not sit there silently
+  } else if (/^stall-giveup/.test(scenario)) {
+    // Forty failed tries to get the audio back: it must pause with a message, not sit there silently.
+    // stall-giveup: page hidden (phone notification wanted). -visible: one banner only. -aborted: the last play() was
+    // aborted because a new paragraph took the element, so nothing may be paused.
     T.start(0);
     await sleep(100);
+    sandbox.document.hidden = scenario !== 'stall-giveup-visible';
     T._interruptSince = Date.now();
     T._interruptTries = 39;
     lock.refusePlay = true;
     T.audioElement.pause();
     T.tryRecoverFromInterruption(T.playbackSessionId);
+    if (scenario === 'stall-giveup-aborted') T.playbackSessionId++;     // before the rejected play() is looked at
     await sleep(100);
     out.isPaused = T.isPaused;
     out.events = events.filter((e) => /PAUSED: Audio was interrupted/.test(e));
