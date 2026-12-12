@@ -563,12 +563,14 @@ const SyncService = {
       const remoteTs = remote ? (remote.updated_at || 0) * 1000 : 0;
       if (local && local.chapterId && localTs > remoteTs + 1500) {
         try {
+          // No client_now here: localTs is usually already in server time (from an accepted save or a pull),
+          // and shifting it by this device's clock offset again would let an older spot beat a newer one.
           const r = await fetch('/api/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               user_id: uid, novel_id: n.id, volume_id: local.volumeId || 'vol_default', chapter_id: local.chapterId,
               paragraph_index: local.paragraphIndex || 0, scroll_percent: local.scrollPercent || 0,
-              client_id: Storage.getClientId(), client_ts: localTs, client_now: Date.now(), saved_at: localTs / 1000
+              client_id: Storage.getClientId(), client_ts: localTs, saved_at: localTs / 1000
             })
           });
           if (r.ok) pushed++;

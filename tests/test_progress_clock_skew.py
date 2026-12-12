@@ -112,7 +112,8 @@ class ClockSkewTests(unittest.TestCase):
     def test_sync_js_sends_client_now(self):
         with open(os.path.join(ROOT, "public", "js", "sync.js"), encoding="utf-8") as f:
             src = f.read()
-        self.assertGreaterEqual(len(re.findall(r"client_now:\s*Date\.now\(\)", src)), 3)
+        self.assertEqual(len(re.findall(r"client_now:\s*Date\.now\(\)", src)), 2)  # live save + queue replay
+        self.assertIn("client_ts: localTs, saved_at: localTs / 1000", src)  # reconcile: stamp may already be server time
         self.assertEqual(len(re.findall(r"fetch\('/api/progress'", src)), 3)
 
 
