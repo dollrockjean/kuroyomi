@@ -267,8 +267,55 @@ def asset_version():
     return version
 
 
+# A short memory of a PC that is registered but does not answer at all (connection refused, tunnel or
+# DNS error, no bytes in a plain Kokoro timeout). Without it every paragraph and every look-ahead ask
+# waits the whole timeout again. Never set by an HTTP answer from a live PC (503 "Studio resting") or
+# by a slow Studio line. Cleared by any audio answer and by a fresh announcement from the PC.
+KOKORO_DOWN_SECONDS = 45
+_KOKORO_DOWN = {}
+
+
+def kokoro_mark_down(user_id):
+    if user_id:
+        with _KOKORO_LOCK:
+            _KOKORO_DOWN[user_id] = time.time() + KOKORO_DOWN_SECONDS
+
+
+def kokoro_clear_down(user_id):
+    if user_id:
+        with _KOKORO_LOCK:
+            _KOKORO_DOWN.pop(user_id, None)
+
+
+def kokoro_down_recently(user_id):
+    if not user_id:
+        return False
+    with _KOKORO_LOCK:
+        until = _KOKORO_DOWN.get(user_id)
+        if until is None:
+            return False
+        if time.time() >= until:
+            _KOKORO_DOWN.pop(user_id, None)
+            return False
+        return True
+
+
+def kokoro_failure_means_down(exc, voice, timeout):
+    """True when a failed ask says the PC itself is not answering, False when a live PC said no."""
+    import urllib.error as _ue
+    if isinstance(exc, _ue.HTTPError):
+        # 503 is the PC saying "resting/busy"; only the tunnel's own "nothing behind me" codes count.
+        return exc.code in (502, 504, 521, 522, 523, 524, 530)
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, (socket.timeout, TimeoutError)) or isinstance(reason, (socket.timeout, TimeoutError)):
+        # A slow Studio line, or a short budget cut off by the line deadline, proves nothing.
+        return timeout >= 15 and not str(voice or "").startswith("vs_")
+    return isinstance(exc, (_ue.URLError, OSError))
+
+
 def kokoro_set(user_id, info):
     with _KOKORO_LOCK:
+        _KOKORO_DOWN.pop(user_id, None)  # a fresh announcement means the PC is back
         if not info or not info.get("url"):
             _KOKORO_ENGINES.pop(user_id, None)
             return
@@ -290,6 +337,7 @@ def kokoro_get(user_id):
     if age > KOKORO_STALE_SECONDS:
         return None
     info["age_seconds"] = round(age, 1)
+    info["_user"] = user_id
     return info
 
 
@@ -326,9 +374,15 @@ def fetch_kokoro_audio(info, text, voice, timeout=20):
             # A sign-in or error page answered with 200 must not go out (and be stored) as the voice.
             print(f"[TTS] PC voice answered with something that is not audio ({len(data or b'')} bytes)")
             return None
+        kokoro_clear_down(info.get("_user"))
         return data
     except Exception as exc:  # noqa: BLE001 - any failure means fall back to Edge
         print(f"[TTS] PC voice unreachable ({type(exc).__name__}): {exc}")
+        try:
+            if kokoro_failure_means_down(exc, voice, timeout):
+                kokoro_mark_down(info.get("_user"))
+        except Exception:  # noqa: BLE001 - the memory must never break the fallback
+            pass
         return None
 
 
@@ -348,7 +402,8 @@ def fetch_kokoro_audio_retry(info, text, voice, timeout=20, deadline=None):
     if budget() < PC_MIN_ASK_SECONDS:
         return None
     data = fetch_kokoro_audio(info, text, voice, timeout=budget())
-    if data is None and time.time() - started < PC_QUICK_FAIL_SECONDS:
+    if data is None and time.time() - started < PC_QUICK_FAIL_SECONDS \
+            and not kokoro_down_recently(info.get("_user")):
         time.sleep(0.4)
         if budget() < PC_MIN_ASK_SECONDS:
             return None
@@ -675,6 +730,9 @@ def parse_json_body(raw):
     return body if isinstance(body, dict) else {}
 
 
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
     # Without a socket timeout a client that sends fewer body bytes than its Content-Length says (a phone that loses
     # signal mid-save) pins a worker thread forever; enough of those and the server stops answering. This limits each
@@ -767,7 +825,20 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
     def deny(self):
         self.send_json({"error": "This device is not linked to that account. Reload the app to re-link it, then try again."}, status=401)
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except CLIENT_GONE as exc:
+            # The phone hung up (it aborts at its own timeout) before or while the answer went out.
+            print(f"[http] client went away ({type(exc).__name__})")
+            self.close_connection = True
+
     def server_error(self, where):
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            # Nobody is left to tell; a 500 write would only raise the same error again.
+            print(f"[http] client went away during {where} ({type(sys.exc_info()[1]).__name__})")
+            self.close_connection = True
+            return
         traceback.print_exc()
         self.send_json({"error": f"Something went wrong on the server ({where}). Please try again."}, status=500)
 
@@ -1131,6 +1202,9 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             if query.get("engine", [""])[0] == "kokoro":
                 wanted_by = query.get("user_id", [""])[0]
                 info = kokoro_get(wanted_by)
+                recently_down = bool(info) and kokoro_down_recently(wanted_by)
+                if recently_down:
+                    info = None  # it just failed to answer: straight to Edge, no new wait
                 if info:
                     kvoice = query.get("kvoice", [voice])[0]
                     studio = kvoice.startswith("vs_")
@@ -1141,7 +1215,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                                                           deadline=line_deadline)
                     if audio_data:
                         engine_used = "kokoro"
-                    elif studio:
+                    elif studio and not kokoro_down_recently(wanted_by):
                         # The new voice (VoiceStudio) is down but the PC may be up: use Kokoro for
                         # this paragraph. Labelled so the app does not store it under the new voice's key.
                         audio_data = fetch_kokoro_audio_retry(info, text, "am_michael",
@@ -1151,7 +1225,8 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 if engine_used == "kokoro-fallback":
                     fallback_reason = "new voice down, Kokoro used"
                 elif engine_used != "kokoro":
-                    fallback_reason = "PC did not answer" if info else "no PC"
+                    fallback_reason = ("PC did not answer (recently down)" if recently_down
+                                       else "PC did not answer" if info else "no PC")
                 kokoro_note(wanted_by, "paragraph asked for the PC",
                             answer=("kokoro" if engine_used == "kokoro" else fallback_reason))
             edge_skipped = False
@@ -2109,6 +2184,12 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 self._thread_semaphore.release()
         finally:
             self._waiting_semaphore.release()
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            print(f"[http] client went away ({type(sys.exc_info()[1]).__name__})")
+            return
+        super().handle_error(request, client_address)
 
     def server_bind(self):
         import socket as s
