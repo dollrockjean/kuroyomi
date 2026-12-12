@@ -119,13 +119,14 @@ VS_PROFILE = {"checked": 0.0, "id": ""}
 GPU_ERROR_RE = re.compile(r"CUDA|CUBLAS|cudnn|out of memory|GPU", re.I)
 # Studio health for /health: the supervisor restarts VoiceStudio when it keeps failing (its CUDA state
 # can stay broken after the card ran out of memory, answering 503 to everything until restarted).
-# "warm" is False until Studio has answered once since this server started or since it last failed: its
+# "warm" is False until Studio has answered once since this server started or since it was restarted: its
 # first answer after a (re)start includes loading the model (~25 s), which is not a reason to rest it.
 VS_STATE = {"fails": 0, "last_fail": 0.0, "last_ok": 0.0, "last_error": "", "cool_until": 0.0,
             "warm": False}
 # When Studio is slow or failing (a game holding the graphics card), stop asking it for a while and
 # answer at once, so the BYoB server reads that paragraph with Kokoro instead of making the listener
 # wait out its timeout. One sentence slower than VS_SLOW_SECONDS, or any failure, starts the pause.
+VS_RESTART_FAILS = 3  # same as the supervisor's "fails >= 3" that restarts VoiceStudio
 VS_SLOW_SECONDS = 12
 VS_COOLDOWN_SECONDS = 120
 
@@ -199,7 +200,11 @@ def vs_pcm(text, voice):
         VS_STATE["last_fail"] = time.time()
         VS_STATE["last_error"] = ("%s: %s" % (type(exc).__name__, exc))[:200]
         VS_STATE["cool_until"] = time.time() + VS_COOLDOWN_SECONDS
-        VS_STATE["warm"] = False
+        # A single failure (a game holding the card) leaves the model loaded, so Studio stays warm and
+        # its next slow line still earns the rest. Only the run of failures that makes the supervisor
+        # restart VoiceStudio (3 in a row) means the model will have to load again.
+        if VS_STATE["fails"] >= VS_RESTART_FAILS:
+            VS_STATE["warm"] = False
         raise
     VS_STATE["fails"] = 0
     VS_STATE["last_ok"] = time.time()

@@ -565,13 +565,17 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz",
             wait_event = _IN_FLIGHT_TTS[cache_key]
         else:
             wait_event = None
-            _IN_FLIGHT_TTS[cache_key] = threading.Event()
+            my_entry = threading.Event()
+            my_entry.result = None
+            _IN_FLIGHT_TTS[cache_key] = my_entry
 
     if wait_event is not None:
         # Wait as long as the first try may take (it used to give up after 25 s while the render it
         # waited on was allowed up to 90 s, and the request failed for nothing).
         wait_event.wait(timeout=timeout_sec + 5.0)
-        return _read_tts_cache(cache_file)
+        # The first request hands over what it got on the entry: a plain-pitch retry is not cached
+        # under the pitched key, so the cache alone would leave the waiter with nothing.
+        return _read_tts_cache(cache_file) or getattr(wait_event, "result", None)
 
     try:
         import edge_tts
@@ -598,6 +602,7 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz",
             data = asyncio.run(asyncio.wait_for(_run(voice, norm_rate, norm_pitch), timeout=timeout_sec))
             if data and len(data) > 100:
                 _write_tts_cache(cache_file, data)
+                my_entry.result = data
                 return data
     except Exception as e:
         print(f"[TTS] Neural TTS synthesis error ({type(e).__name__}) for voice='{voice}' rate='{norm_rate}' pitch='{norm_pitch}': {e}")
@@ -614,6 +619,7 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz",
                     # for, or every later request at this pitch gets the plain one from the cache.
                     if norm_rate == "+0%" and norm_pitch == "+0Hz":
                         _write_tts_cache(cache_file, data)
+                    my_entry.result = data
                     return data
         except Exception as retry_err:
             print(f"[TTS] Retry failed ({type(retry_err).__name__}) for voice='{voice}': {retry_err}")
