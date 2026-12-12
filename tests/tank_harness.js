@@ -314,6 +314,22 @@ const DAY = 86400000;
     out.ghostGone = !A.has('k1');
     out.missingAdded = A.has('k3');
     out.keptK2 = A.has('k2');
+    // the clip found only on disk is counted by an estimate (the average of the listed clips), so it counts against the cap
+    const k3 = A.entries().find((e) => e.key === 'k3');
+    out.k3Bytes = k3 ? k3.bytes : 0;
+    out.k3Seconds = k3 ? k3.seconds : 0;
+    out.statsSeconds = A.stats().seconds;
+    out.statsBytes = A.stats().bytes;
+    out.listedBytes = A.entries().find((e) => e.key === 'k2').bytes;
+    // with nothing measured to average, a constant guess is used
+    const B = loadTank(makeSandbox(null));
+    await B.init();
+    await B._tx('readwrite', (s) => s.put({ key: 'raw', blob: blob, bytes: 5000, seconds: 3, savedAt: 1, playedAt: 0 }));
+    await B.reconcile();
+    const raw = B.entries().find((e) => e.key === 'raw');
+    out.rawBytes = raw ? raw.bytes : 0;
+    out.rawSeconds = raw ? raw.seconds : 0;
+    clearTimeout(B._trimTimer);
     // init itself: its read of the list aborts, and the keys still bring the clips back
     A._meta = new Map(); A._ready = null;
     const real = A._db.transaction;

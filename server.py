@@ -1724,12 +1724,17 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             if (client_now is not None and client_now == client_now and abs(client_now) != float("inf")
                     and abs(now * 1000 - client_now) < 400 * 86400 * 1000):
                 skew_ms = now * 1000 - client_now
+            refuse_if_row = False
             if client_ts is not None and skew_ms is not None and client_ts == client_ts and abs(client_ts) != float("inf"):
                 # client_ts stays as the device's own stamp (it only orders that device's saves); updated_at is server time
                 adjusted = client_ts + skew_ms
                 if (now - 45 * 86400) * 1000 < adjusted <= now * 1000:
                     now = adjusted / 1000.0
-                # otherwise (after its own send time, or over 45 days old): arrival time, as before
+                else:
+                    # Over 45 days old, or stamped after its own send time (clock corrected while offline): its true
+                    # age is unknown, so arrival time would beat newer saves from other devices. It may fill an empty
+                    # slot, but never replaces a stored place.
+                    refuse_if_row = True
             elif client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < future_limit_ms:
                 now = client_ts / 1000.0
             elif client_ts is not None and client_ts >= future_limit_ms:
@@ -1737,6 +1742,15 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 # correct save from that device would then look older than it and be dropped for good. A clock that
                 # runs behind is fine: its stamps still order that device's own saves.
                 client_id = client_ts = None
+
+            if refuse_if_row:
+                cur.execute("SELECT updated_at FROM reading_progress WHERE user_id = ? AND novel_id = ?", (user_id, novel_id))
+                existing = cur.fetchone()
+                if existing:
+                    print(f"[progress] refused a queued save with an unusable stamp for {novel_id}; kept the stored place")
+                    conn.close()
+                    self.send_json({"success": True, "updated_at": existing[0], "applied": False})
+                    return
 
             cur.execute("""
                 INSERT INTO reading_progress (id, user_id, novel_id, volume_id, chapter_id, paragraph_index, scroll_percent, updated_at, client_id, client_ts)

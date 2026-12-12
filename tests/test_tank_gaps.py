@@ -93,6 +93,17 @@ class TankGapTests(unittest.TestCase):
         self.assertTrue(r["keptK2"])
         self.assertEqual(r["afterAbortedInit"], [True, True, False], "init did not recover from an aborted list read")
 
+    def test_a_clip_found_only_on_disk_counts_against_the_cap(self):
+        r = run("gap-reconcile")
+        self.assertGreater(r["k3Bytes"], 0, "a clip found only on disk counted as 0 bytes and escaped the storage cap")
+        self.assertGreater(r["k3Seconds"], 0, "a clip found only on disk counted as 0 seconds in the minutes stored")
+        self.assertEqual(r["k3Bytes"], r["listedBytes"], "the estimate is the average of the clips already listed")
+        self.assertEqual(r["k3Seconds"], 3)
+        self.assertEqual(r["statsSeconds"], 6)
+        self.assertEqual(r["statsBytes"], 2 * r["listedBytes"])
+        self.assertGreater(r["rawBytes"], 0, "with nothing measured, a constant guess should still be used")
+        self.assertGreater(r["rawSeconds"], 0)
+
     def test_fill_counts_a_line_stored_under_the_other_engines_key(self):
         r = run("tts-fill-fallback-key")
         self.assertTrue(r["keysDiffer"])

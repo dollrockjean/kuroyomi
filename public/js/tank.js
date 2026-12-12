@@ -314,9 +314,15 @@
       for (const [k, m] of Array.from(this._meta)) {
         if (!onDisk.has(k) && !((m.savedAt || 0) >= startedAt)) this._meta.delete(k);
       }
+      // Sizes are unknown without reading the clip, so a clip found only on disk gets an estimate: the average of
+      // the clips already listed with a measured size, else a 6 second clip at the 20 MB/hour guess. Counting it as
+      // nothing would let it escape the storage cap and make the minutes stored read low. It ages from now.
+      let nb = 0, ns = 0, n = 0;
+      for (const m of this._meta.values()) { if (m.bytes > 0 && m.seconds > 0) { nb += m.bytes; ns += m.seconds; n++; } }
+      const estSeconds = n ? ns / n : 6;
+      const estBytes = n ? Math.round(nb / n) : Math.round(6 * this.BYTES_PER_SECOND);
       for (const k of onDisk) {
-        // Sizes are unknown without reading the clip: they count as nothing, and age from now
-        if (!this._meta.has(k)) this._meta.set(k, { bytes: 0, seconds: 0, savedAt: startedAt, playedAt: 0 });
+        if (!this._meta.has(k)) this._meta.set(k, { bytes: estBytes, seconds: estSeconds, savedAt: startedAt, playedAt: 0, estimated: true });
       }
     },
 
