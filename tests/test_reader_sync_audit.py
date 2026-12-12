@@ -81,6 +81,57 @@ class ReaderSyncAuditTests(unittest.TestCase):
         self.assertEqual(res["chapterId"], "rejected")
         self.assertEqual(res["savedAt"], 9999000)
 
+    def test_errored_live_save_is_queued_not_dropped(self):
+        for mode in ("500-html", "500-json", "ok-nosuccess"):
+            with self.subTest(mode=mode):
+                res = run("errored-live-save", mode)
+                self.assertEqual(res["queued"], [["nov-x", "c3"]], "an errored save was dropped")
+                self.assertEqual(res["label"], "LOCAL ONLY")
+                if mode.startswith("500"):
+                    self.assertTrue(res["warned"], "no warning naming the novel and the HTTP status")
+
+    def test_refused_live_save_does_not_show_saved(self):
+        res = run("refused-not-saved", "live")
+        self.assertNotEqual(res["label"], "SAVED")
+
+    def test_replay_toast_excludes_refused_saves_but_queue_is_cleared(self):
+        res = run("refused-not-saved", "queue")
+        self.assertEqual(res["toasts"], ["Online: Synced 1 reading position(s)"])
+        self.assertEqual(res["queueLeft"], 0, "a handled (refused) record must leave the queue")
+
+    def test_hung_progress_posts_are_aborted_by_the_timeout(self):
+        res = run("progress-timeout", "live")
+        self.assertTrue(res["fired"], "no 15 s timer was armed for the live save")
+        self.assertTrue(res["signalPassed"])
+        self.assertTrue(res["aborted"])
+        self.assertTrue(res["keepalive"], "live save lost keepalive")
+        self.assertEqual(res["queued"], 1, "the aborted live save was not queued")
+        res = run("progress-timeout", "queue")
+        self.assertTrue(res["fired"])
+        self.assertTrue(res["aborted"])
+        self.assertEqual(res["queued"], 1)
+        self.assertEqual(res["tries"], 0, "a timeout must not count as a strike")
+        self.assertFalse(res["flagAfter"])
+        res = run("progress-timeout", "reconcile")
+        self.assertTrue(res["fired"])
+        self.assertTrue(res["aborted"])
+        self.assertEqual(res["pushed"], 0)
+        self.assertEqual(res["localSavedAt"], 9000000)
+
+    def test_queued_save_the_server_keeps_answering_with_errors_is_dropped_after_8(self):
+        res = run("queue-strikes", "error")
+        self.assertEqual(res["left"][:7], [1] * 7)
+        self.assertEqual(res["tries"][:7], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(res["left"][7:], [0, 0, 0])
+        self.assertTrue(res["warned"])
+
+    def test_network_errors_and_missing_books_never_count_as_strikes(self):
+        for mode in ("network", "missing"):
+            with self.subTest(mode=mode):
+                res = run("queue-strikes", mode)
+                self.assertEqual(res["left"], [1] * 10)
+                self.assertEqual(res["tries"], [0] * 10)
+
     def test_autoscroll_pause_timer_cannot_advance_the_chapter_twice(self):
         res = run("autoscroll-advance")
         self.assertEqual(res["scheduledAfterResume"], 1)

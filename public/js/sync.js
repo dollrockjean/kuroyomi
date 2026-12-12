@@ -338,7 +338,7 @@ const SyncService = {
     const reqSeq = record.seq || 0;
 
     try {
-      fetch('/api/progress', {
+      fetchWithTimeout('/api/progress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -353,7 +353,7 @@ const SyncService = {
           client_now: Date.now()
         }),
         keepalive: true
-      }).then(res => res.json()).then(data => {
+      }, 15000).then(res => res.json().then(data => ({ res, data }), () => ({ res, data: null }))).then(({ res, data }) => {
         if (data && data.missing) {
           Storage.queueOfflineProgress(record);
           this.updateStatus('offline', 'RESTORING');
@@ -364,8 +364,16 @@ const SyncService = {
           }
           return;
         }
+        if (!res.ok || !data || !data.success) {
+          // The server answered but did not take the save (error page, 500, JSON without success): keep it, like a network error
+          console.warn('Progress save not accepted, queuing offline:', record.novel_id, 'HTTP', res.status);
+          Storage.queueOfflineProgress(record);
+          this.updateStatus('offline', 'LOCAL ONLY');
+          return;
+        }
         if (data && data.success) {
-          this.updateStatus('synced', 'SAVED');
+          // applied:false = refused as stale: it was not saved, so do not say SAVED
+          this.updateStatus('synced', data.applied === false ? 'ONLINE' : 'SAVED');
           // Anything parked while the connection was bad can go now (the server drops it if it is stale)
           if (Storage.getOfflineProgressQueue().length > 0) this.flushOfflineQueue();
           // applied:false = the server refused this save as stale and returned the winner's time: leave local alone
@@ -425,7 +433,7 @@ const SyncService = {
       for (const record of queue) {
         try {
           const uid = record.user_id || activeUid;
-          const res = await fetch('/api/progress', {
+          const res = await fetchWithTimeout('/api/progress', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -439,14 +447,25 @@ const SyncService = {
               client_ts: record.client_ts,
               client_now: Date.now()
             })
-          });
-          const data = await res.json();
+          }, 15000);
+          const data = await res.json().catch(() => null);
+          if (data && data.missing) {
+            failed.push(record); // the server does not have this book yet: keep, no strike
+            continue;
+          }
           if (!(data && data.success)) {
-            failed.push(record);
+            // The server answered but would not take it. Count the strike; a record it never takes must not wait forever.
+            record.tries = (record.tries || 0) + 1;
+            if (record.tries >= 8) {
+              console.warn('Dropping a queued progress save the server keeps refusing:', record.novel_id, 'HTTP', res.status);
+            } else {
+              failed.push(record);
+            }
             continue;
           }
           {
-            syncedCount++;
+            // applied:false = refused as stale: handled (leaves the queue) but not a saved position
+            if (data.applied !== false) syncedCount++;
             // A replayed save only refreshes local state if the server took it and nothing newer was saved since
             if (data.updated_at && data.applied !== false && (record.client_ts || 0) >= (this._lastClientTs || 0)) {
               Storage.saveLocalProgress(record.novel_id, {
@@ -590,14 +609,14 @@ const SyncService = {
         try {
           // No client_now here: localTs is in server time once a save was accepted or pulled (saves still on device
           // time sit in the offline queue, skipped above); shifting it again would let an older spot beat a newer one.
-          const r = await fetch('/api/progress', {
+          const r = await fetchWithTimeout('/api/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               user_id: uid, novel_id: n.id, volume_id: local.volumeId || 'vol_default', chapter_id: local.chapterId,
               paragraph_index: local.paragraphIndex || 0, scroll_percent: local.scrollPercent || 0,
               client_id: Storage.getClientId(), client_ts: localTs, saved_at: localTs / 1000
             })
-          });
+          }, 15000);
           if (r.ok) {
             pushed++;
             const data = await r.json().catch(() => null);
@@ -622,7 +641,7 @@ const SyncService = {
               }
             }
           }
-        } catch (e) {}
+        } catch (e) { console.warn('Reconcile push failed for', n.id, e); }
       } else if (remote && remoteTs > localTs + 1500 && !queued.has(n.id)) {
         Storage.saveLocalProgress(n.id, {
           ...(local || {}),

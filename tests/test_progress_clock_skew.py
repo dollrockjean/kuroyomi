@@ -117,7 +117,7 @@ class ClockSkewTests(unittest.TestCase):
         self.assertIn("localTs > remoteTs + 1500 && !queued.has(n.id)", src)  # queued device-time saves go via the queue
         self.assertIn("remoteTs > localTs + 1500 && !queued.has(n.id)", src)  # and are not overwritten by a pull first
         self.assertIn("(!r.user_id || r.user_id === uid)", src)  # another account's leftover record does not block this book
-        self.assertEqual(len(re.findall(r"fetch\('/api/progress'", src)), 3)
+        self.assertEqual(len(re.findall(r"(?:fetchWithTimeout|fetch)\('/api/progress'", src)), 3)
 
 
 if __name__ == "__main__":
