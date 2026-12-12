@@ -137,7 +137,10 @@ class PhoneTankTests(unittest.TestCase):
         self.assertIn("running low", r["lowToasts"][0])
         self.assertEqual(len(r["allToasts"]), 2)
         self.assertIn("ran out", r["allToasts"][1])
-        self.assertFalse(r["resetLow"], "signal back re-arms the warning")
+        # Spec change (stall review 4): signal back re-arms the warning only once the stored audio is built up again,
+        # or patchy signal would nag on every flicker
+        self.assertTrue(r["resetLow"], "a flicker of signal with little stored re-armed the warning")
+        self.assertFalse(r["resetAfterRefill"], "the warning did not re-arm once the tank was built up")
 
     def test_mobile_data_is_off_by_default(self):
         r = run("sizing")

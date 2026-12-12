@@ -302,6 +302,8 @@ const DAY = 86400000;
     // The first open of the database fails: the next save tries again instead of the tank staying dead
     const env = makeSandbox(null);
     const A = loadTank(env);
+    await sleep(30);          // tank.js opens the database by itself when it loads: let that finish, then start over
+    A.resetDb();
     const realOpen = env.sandbox.indexedDB.open.bind(env.sandbox.indexedDB);
     let opens = 0;
     env.sandbox.indexedDB.open = (name) => {
@@ -439,7 +441,10 @@ const DAY = 86400000;
       T.warnRanOut(false);
       out.allToasts = toasts.slice();
       T.noteNetworkBack();
-      out.resetLow = T._lowWarned;
+      out.resetLow = T._lowWarned;               // little is stored: a flicker of signal must not re-arm the warning
+      T.readyAheadSeconds = () => A.LOW_SECONDS + 60;
+      T.noteNetworkBack();
+      out.resetAfterRefill = T._lowWarned;       // the tank is built up again: now it does
     } else if (scenario === 'tts-low-kokoro') {
       // After a dead zone, the PC voice answering again must re-arm the low and ran-out warnings
       const toasts = [];
@@ -499,9 +504,8 @@ const DAY = 86400000;
       const rests = [];
       for (let i = 0; i < 2; i++) {
         T._tankFillRestUntil = 0;
-        const t = Date.now();
         await T.fillTank(0);
-        rests.push(Math.round((T._tankFillRestUntil - t) / 1000));
+        rests.push(Math.round((T._tankFillRestUntil - Date.now()) / 1000));      // what is left of the rest just taken
       }
       out.rests = rests;
       out.restIsNet = T._tankRestIsNet;
