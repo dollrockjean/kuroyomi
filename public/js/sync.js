@@ -555,16 +555,20 @@ const SyncService = {
     const serverProg = new Map((state.progress || []).map(p => [p.novel_id, p]));
     const serverNovels = new Set((state.novels || []).map(n => n.id));
     let pushed = 0, pulled = 0;
+    // A save still waiting in the offline queue may carry this device's own clock: let the queue send it (it adds
+    // client_now, so the server corrects a fast or slow clock) instead of pushing it here uncorrected.
+    const queued = new Set((Storage.getOfflineProgressQueue() || []).map(r => r && r.novel_id));
+    if (queued.size) this.flushOfflineQueue();
     for (const n of (novels || [])) {
       if (!serverNovels.has(n.id)) continue;
       const local = Storage.getLocalProgress(n.id, uid);
       const remote = serverProg.get(n.id);
       const localTs = (local && local.savedAt) || 0;
       const remoteTs = remote ? (remote.updated_at || 0) * 1000 : 0;
-      if (local && local.chapterId && localTs > remoteTs + 1500) {
+      if (local && local.chapterId && localTs > remoteTs + 1500 && !queued.has(n.id)) {
         try {
-          // No client_now here: localTs is usually already in server time (from an accepted save or a pull),
-          // and shifting it by this device's clock offset again would let an older spot beat a newer one.
+          // No client_now here: localTs is in server time once a save was accepted or pulled (saves still on device
+          // time sit in the offline queue, skipped above); shifting it again would let an older spot beat a newer one.
           const r = await fetch('/api/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
