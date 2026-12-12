@@ -82,10 +82,13 @@
         else { live.push(e); used += e.bytes || 0; }
       }
       if (used <= budgetBytes) return drop;
-      // Played clips go before unplayed ones (unplayed is audio still ahead of him), oldest first.
+      // Played clips go before unplayed ones (unplayed is audio still ahead of him), oldest first. Among unplayed
+      // clips the newest saved goes first: the fill saves in reading order, so those are the farthest ahead and the
+      // lines he is about to hear stay.
       const order = live.filter(e => !keep.has(e.key)).sort((a, b) => {
         const ap = a.playedAt ? 0 : 1, bp = b.playedAt ? 0 : 1;
         if (ap !== bp) return ap - bp;
+        if (ap === 1) return (b.savedAt || 0) - (a.savedAt || 0);
         return (a.playedAt || a.savedAt || 0) - (b.playedAt || b.savedAt || 0);
       });
       for (const e of order) {
@@ -203,7 +206,17 @@
     openDb() {
       if (this._dbPromise) return this._dbPromise;
       const gen = this._dbGen || 0;
-      this._dbPromise = new Promise((resolve) => {
+      let failed = false;
+      let p = null;
+      // A failed open is not remembered: the next save or read tries again. Only three in a row mean this
+      // browser really does not allow stored audio.
+      const fail = (resolve, hard) => {
+        failed = true;
+        if (hard) { this._dbFails = (this._dbFails || 0) + 1; if (this._dbFails >= 3) this.disabled = true; }
+        if (this._dbPromise === p) this._dbPromise = null;
+        resolve(null);
+      };
+      p = new Promise((resolve) => {
         try {
           if (typeof indexedDB === 'undefined' || !indexedDB) { this.disabled = true; resolve(null); return; }
           const req = indexedDB.open(DB_NAME, 1);
@@ -213,19 +226,21 @@
           };
           req.onsuccess = () => {
             const db = req.result;
-            // An open that was given up on (resetDb) and answers late must not replace the newer connection
-            if (gen !== (this._dbGen || 0)) { try { db.close(); } catch (e) {} resolve(null); return; }
+            // An open that was given up on (resetDb, or blocked) and answers late must not replace the newer connection
+            if (failed || gen !== (this._dbGen || 0)) { try { db.close(); } catch (e) {} resolve(null); return; }
+            this._dbFails = 0;
             this._db = db;
             // iPhone Safari can drop the connection while the phone is locked ("Connection to Indexed
             // Database server lost"). Forget it so the next use opens a fresh one.
             try { db.onclose = () => { if (this._db === db) { this._db = null; this._dbPromise = null; } }; } catch (e) {}
             resolve(db);
           };
-          req.onerror = () => { this.disabled = true; resolve(null); };
-          req.onblocked = () => resolve(null);
-        } catch (e) { this.disabled = true; resolve(null); }
+          req.onerror = () => fail(resolve, true);
+          req.onblocked = () => fail(resolve, false);
+        } catch (e) { fail(resolve, true); }
       });
-      return this._dbPromise;
+      if (!failed) this._dbPromise = p;
+      return p;
     },
 
     // Runs one transaction. Resolves { ok, out }: ok is false when the transaction failed (disk full,
@@ -233,7 +248,7 @@
     // (InvalidStateError when starting a transaction) is reopened once.
     _txr(mode, fn, retried) {
       return this.openDb().then((db) => new Promise((resolve) => {
-        if (!db) { resolve({ ok: false, out: null }); return; }
+        if (!db) { resolve({ ok: false, out: null, noDb: true }); return; }
         let tx;
         try {
           tx = db.transaction(STORE, mode);
@@ -277,6 +292,7 @@
           };
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();      // an aborted read fires neither of the above
         } catch (e) { resolve(); }
       })).then(() => this.trim()).then(() => this.updateUI());
       return this._ready;
@@ -315,11 +331,22 @@
       // and the minutes-left count promises audio that is not there. Make room for the next one.
       if (!r.ok) {
         this._putFailures = (this._putFailures || 0) + 1;
+        // Saves that keep failing with the database open mean the phone's storage is full: say so once, and show it
+        // in the settings row until a save works again
+        if (!r.noDb) {
+          this._putFailStreak = (this._putFailStreak || 0) + 1;
+          if (this._putFailStreak >= 3 && !this._fullNotified) {
+            this._fullNotified = true;
+            this.notify('Phone storage full', 'Free up space to keep read aloud audio for dead zones.');
+            this.updateUI();
+          }
+        }
         if (!this._trimTimer) {
           this._trimTimer = setTimeout(() => { this._trimTimer = null; this.trim(); this.updateUI(); }, 5000);
         }
         return false;
       }
+      if (this._putFailStreak) { this._putFailStreak = 0; this._fullNotified = false; this.updateUI(); }
       this._meta.set(key, { bytes: rec.bytes, seconds: rec.seconds, savedAt: now, playedAt: 0 });
       if (!this._trimTimer) {
         this._trimTimer = setTimeout(() => { this._trimTimer = null; this.trim(); this.updateUI(); }, 5000);
@@ -377,6 +404,7 @@
 
     statusText() {
       if (this.disabled) return 'This browser does not allow stored audio.';
+      if ((this._putFailStreak || 0) >= 3) return 'Phone storage full. Free up space.';
       const s = this.stats();
       const mb = Math.round(s.bytes / 1048576);
       const mode = this.currentFillMode();

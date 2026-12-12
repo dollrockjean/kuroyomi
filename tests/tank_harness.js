@@ -241,6 +241,66 @@ const DAY = 86400000;
     out.ghost = await A.get('ghost');
     out.ghostListed = A.has('ghost');
     clearTimeout(A._trimTimer);
+  } else if (scenario === 'gap-evict-ahead') {
+    // Ten unplayed clips saved in reading order, room for six: the six nearest lines stay
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    const now = Date.now();
+    const e = [];
+    for (let i = 0; i < 10; i++) e.push({ key: 'k' + i, bytes: 100, seconds: 10, savedAt: now - (10 - i) * 1000, playedAt: 0 });
+    out.plan = A.evictionPlan(e, 600, now, new Set());
+  } else if (scenario === 'gap-storage-full') {
+    // Saves keep failing with the database open: the settings row says so, one message, and it clears when a save works
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    const toasts = [];
+    env.win.App = { showToast: (m) => toasts.push(m) };
+    await A.init();
+    const blob = new Blob([new Uint8Array(5000).fill(1)]);
+    const db = A._db;
+    const real = db.transaction;
+    db.transaction = (n, mode) => {
+      const tx = real(n, mode);
+      if (mode === 'readwrite') setTimeout(() => { tx.oncomplete = null; if (tx.onabort) tx.onabort(); }, 0);
+      return tx;
+    };
+    out.statusBefore = A.statusText();
+    for (let i = 0; i < 4; i++) await A.put('full' + i, blob, 3);
+    out.statusFull = A.statusText();
+    out.toastsFull = toasts.length;
+    db.transaction = real;
+    out.putOk = await A.put('fits', blob, 3);
+    out.statusAfter = A.statusText();
+    clearTimeout(A._trimTimer);
+  } else if (scenario === 'gap-open-retry') {
+    // The first open of the database fails: the next save tries again instead of the tank staying dead
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    const realOpen = env.sandbox.indexedDB.open.bind(env.sandbox.indexedDB);
+    let opens = 0;
+    env.sandbox.indexedDB.open = (name) => {
+      opens++;
+      if (opens === 1) { const req = { result: null }; setTimeout(() => { if (req.onerror) req.onerror(); }, 0); return req; }
+      return realOpen(name);
+    };
+    const blob = new Blob([new Uint8Array(5000).fill(1)]);
+    out.first = await A.put('k1', blob, 3);
+    out.disabledAfterFirst = A.disabled;
+    out.second = await A.put('k2', blob, 3);
+    out.opens = opens;
+    clearTimeout(A._trimTimer);
+  } else if (scenario === 'gap-init-abort') {
+    // The read of the clip list aborts: init() must still finish (it fires onabort, not oncomplete)
+    const env = makeSandbox(null);
+    const A = loadTank(env);
+    await A.openDb();
+    const real = A._db.transaction;
+    A._db.transaction = (n, mode) => {
+      const tx = real(n, mode);
+      setTimeout(() => { tx.oncomplete = null; if (tx.onabort) tx.onabort(); }, 0);
+      return tx;
+    };
+    out.result = await Promise.race([A.init().then(() => 'done'), sleep(800).then(() => 'hung')]);
   } else if (scenario.indexOf('tts-') === 0) {
     const conn = scenario === 'tts-nofill' ? undefined : { type: 'wifi' };
     const env = makeSandbox(conn);
@@ -354,6 +414,58 @@ const DAY = 86400000;
       out.allToasts = toasts.slice();
       T.noteNetworkBack();
       out.resetLow = T._lowWarned;
+    } else if (scenario === 'tts-low-kokoro') {
+      // After a dead zone, the PC voice answering again must re-arm the low and ran-out warnings
+      const toasts = [];
+      env.win.App = { showToast: (m) => toasts.push(m) };
+      T.engineMode = 'edge';
+      T.isPlaying = true; T.isPaused = false; T.currentIndex = 0;
+      for (let i = 1; i <= 3; i++) await A.put(T.cacheKeyFor(paras[i]), new Blob([new Uint8Array(3000)]), 2);
+      env.sandbox.navigator.onLine = false;
+      T.checkAudioLow(true);
+      out.firstLow = toasts.length;
+      T.warnRanOut(false);
+      out.warnedBefore = [T._lowWarned, T._ranOutWarned];
+      env.sandbox.navigator.onLine = true;
+      T.engineMode = 'kokoro';
+      relayEngine = 'kokoro';
+      await T.getAudioBlobUrl('Made by the PC.', T.selectedVoice, 1.0, 0);
+      out.afterRelay = [T._lowWarned, T._ranOutWarned];
+      T.engineMode = 'edge';
+      env.sandbox.navigator.onLine = false;
+      const before = toasts.length;
+      T.checkAudioLow(true);
+      out.secondLow = toasts.length - before;
+    } else if (scenario === 'tts-fill-backoff') {
+      // Storage full: each fill gives up after three failed saves, and the rest before the next one doubles up to 30 min
+      T.engineMode = 'edge';
+      T.isPlaying = true; T.isPaused = false;
+      A.target = () => 30 * 60;
+      const real = A._db.transaction;
+      A._db.transaction = (n, mode) => {
+        const tx = real(n, mode);
+        if (mode === 'readwrite') setTimeout(() => { tx.oncomplete = null; if (tx.onabort) tx.onabort(); }, 0);
+        return tx;
+      };
+      const rests = [];
+      for (let i = 0; i < 6; i++) {
+        T._tankFillRestUntil = 0;
+        const t = Date.now();
+        await T.fillTank(0);
+        rests.push(Math.round((T._tankFillRestUntil - t) / 1000));
+      }
+      out.rests = rests;
+      clearTimeout(A._trimTimer);
+    } else if (scenario === 'tts-fill-ready-hang') {
+      // The tank never says it is ready: the fill gives up waiting and carries on, and is not stuck "filling" for good
+      T.engineMode = 'edge';
+      T.isPlaying = true; T.isPaused = false;
+      A.target = () => 60;
+      T.TANK_READY_TIMEOUT_MS = 300;
+      A._ready = new Promise(noop);
+      out.settled = await Promise.race([T.fillTank(0).then(() => 'done'), sleep(2500).then(() => 'hung')]);
+      out.filling = !!T._tankFilling;
+      out.stored = A.stats().clips;
     } else if (scenario === 'tts-fill' || scenario === 'tts-nofill') {
       T.engineMode = 'edge';
       T.isPlaying = true; T.isPaused = false;

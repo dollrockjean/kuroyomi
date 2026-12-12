@@ -1076,7 +1076,7 @@ const TTSEngine = {
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) this.probeEngines(true);
     });
-    window.addEventListener('online', () => this.probeEngines(true));
+    window.addEventListener('online', () => { this.noteNetworkBack(); this.probeEngines(true); });
 
     this.audioElement.playsInline = true;
     this.testAudioElement.playsInline = true;
@@ -2212,6 +2212,7 @@ const TTSEngine = {
           const storeKey = engineHeader === 'kokoro'
             ? cacheKey : this.cacheKeyFor(text, voiceId, pVal, 'edge');
           const blobUrl = await storeBlob(blob, storeKey);
+          this.noteNetworkBack();      // the server answered: the low and ran-out warnings may fire again next time
           this.engineActive = actualEngine;
           if (actualEngine === 'kokoro') {
             this._pcFailStreak = 0;
@@ -3201,7 +3202,8 @@ const TTSEngine = {
     let failures = 0;
     const protect = new Set();
     try {
-      try { await tank._ready; } catch (e) {}
+      // A hung tank must not leave _tankFilling set for good (it would block every later fill)
+      try { await this.tankWait(tank._ready, this.TANK_READY_TIMEOUT_MS); } catch (e) {}
       const goal = tank.target();
       let ahead = 0;
       const step = async (text) => {
@@ -3245,7 +3247,12 @@ const TTSEngine = {
     } finally {
       this._tankFilling = false;
       if (stored) this.logEvent(`phone tank: ${stored} clips stored ahead`);
-      if (failures >= 3) this._tankFillRestUntil = Date.now() + 120000;
+      // Storage full: rest twice as long each time (2 min, 4, 8, ... up to 30), until a clip is stored again
+      if (stored) this._tankRestMs = 0;
+      if (failures >= 3) {
+        this._tankRestMs = Math.min(1800000, (this._tankRestMs || 60000) * 2);
+        this._tankFillRestUntil = Date.now() + this._tankRestMs;
+      }
       try { await tank.trim(protect); } catch (e) {}
       tank.updateUI();
     }
