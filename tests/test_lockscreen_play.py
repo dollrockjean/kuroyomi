@@ -53,6 +53,16 @@ class LockScreenPlayTests(unittest.TestCase):
         self.assertEqual(r["rebuilds"][0]["i"], 0)
         self.assertLess(r["rebuilds"][0]["at"], 2200)
 
+    def test_os_resume_after_a_skip_while_paused_starts_the_new_line(self):
+        r = run("lockscreen-play-event-reload")
+        self.assertEqual(r["indexAfterSkip"], 1)
+        self.assertEqual(r["spokeAfterPlay"], [1], "the OS resume played the old line")
+        self.assertEqual(r["indexAfterPlay"], 1)
+
+    def test_a_skip_before_the_no_progress_check_is_not_rebuilt_over(self):
+        r = run("lockscreen-skip-in-window")
+        self.assertEqual(r["rebuilds"], [], "the old play's timer rebuilt a line the listener had skipped past")
+
     def test_play_with_nothing_to_read_does_not_claim_playing(self):
         r = run("lockscreen-nothing")
         self.assertFalse(r["isPlaying"])

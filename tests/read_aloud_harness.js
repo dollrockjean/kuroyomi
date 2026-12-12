@@ -25,6 +25,7 @@ const noop = () => {};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const fetched = [];
+const relayCalls = [];     // relay-out-of-time: the lines asked of the PC voice
 function fakeFetch(url, opts) {
   const u = new URL(url, 'https://byob.test');
   if (u.pathname !== '/api/tts/speak') return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
@@ -42,6 +43,15 @@ function fakeFetch(url, opts) {
     const viaPc = u.searchParams.get('engine') === 'kokoro';
     if (viaPc && /Bad/.test(text)) {
       return Promise.resolve({ ok: false, status: 500, headers: { get: () => null }, blob: async () => new Blob([]) });
+    }
+    return Promise.resolve({ ok: true, status: 200, headers: { get: (h) => (h === 'X-BYoB-Engine' ? (viaPc ? 'kokoro' : 'edge') : null) }, blob: async () => new Blob([bytes]) });
+  }
+  if (scenario === 'relay-out-of-time') {
+    const viaPc = u.searchParams.get('engine') === 'kokoro';
+    if (viaPc) relayCalls.push(text);
+    if (viaPc && /Slow/.test(text)) {
+      // The server's Studio line ran out of its time budget
+      return Promise.resolve({ ok: false, status: 503, headers: { get: (h) => (h === 'X-BYoB-Out-Of-Time' ? '1' : (h === 'Retry-After' ? '1' : null)) }, blob: async () => new Blob([]) });
     }
     return Promise.resolve({ ok: true, status: 200, headers: { get: (h) => (h === 'X-BYoB-Engine' ? (viaPc ? 'kokoro' : 'edge') : null) }, blob: async () => new Blob([bytes]) });
   }
@@ -134,6 +144,9 @@ const paragraphs = {
   'lockscreen-route-stuck': ['Line zero here.', 'Line one here.'],
   'lockscreen-dead-element': ['Line zero here.', 'Line one here.'],
   'lockscreen-nothing': [],
+  'relay-out-of-time': ['Placeholder line.'],
+  'lockscreen-play-event-reload': ['Line zero here.', 'Line one here.', 'Line two here.'],
+  'lockscreen-skip-in-window': ['Line zero here.', 'Line one here.', 'Line two here.'],
   'stall-hold-offline': ['Line zero here.', 'Line one here.'],
   'stall-tank-hangs': ['Line zero here.', 'Line one here.'],
   'stall-throttled': ['Stuck line here.', 'After the stuck line.'],
@@ -351,6 +364,52 @@ async function tick(n, ms) {
     await sleep(50);
     out.isPlaying = T.isPlaying;
     out.playbackState = mediaSession.playbackState;
+  } else if (scenario === 'relay-out-of-time') {
+    T.engineMode = 'kokoro';
+    T.kokoro = { device: 'cpu', deviceName: 'test', rtf: 10 };
+    const fetchLine = async (t) => { try { return !!(await T.getAudioBlobUrl(t, 'en-US-BrianNeural', '+0%', undefined, 0)); } catch (e) { return 'threw: ' + e.message; } };
+    const asked = (t) => relayCalls.filter((x) => x === t).length;
+    const edgeFor = (t) => fetched.filter((x) => x === t).length - asked(t);
+    out.good1 = await fetchLine('First good line.');
+    const t0 = Date.now();
+    out.slow1 = await fetchLine('Slow line one.');
+    out.slow1Ms = Date.now() - t0;
+    out.slow1Asked = asked('Slow line one.');
+    out.slow1Edge = edgeFor('Slow line one.');
+    out.usableAfterFirst = T.kokoroUsable();
+    out.good2 = await fetchLine('Second good line.');       // a PC success in between starts the count again
+    out.slow2 = await fetchLine('Slow line two.');
+    out.usableAfterReset = T.kokoroUsable();
+    out.slow3 = await fetchLine('Slow line three.');         // the previous PC line was also out of time
+    out.usableAfterTwoInARow = T.kokoroUsable();
+    out.events = events.filter((e) => /PC voice/.test(e));
+  } else if (scenario === 'lockscreen-play-event-reload') {
+    // Paused, the car's next button, then the OS itself resumes the element (no media-session play): it must start the new line
+    T.start(0);
+    await sleep(100);
+    H.pause();
+    await sleep(50);
+    sandbox.navigator.onLine = false;
+    H.nexttrack();
+    out.indexAfterSkip = T.currentIndex;
+    const before = speakCalls.length;
+    await T.audioElement.play();
+    await sleep(300);
+    out.indexAfterPlay = T.currentIndex;
+    out.spokeAfterPlay = speakCalls.slice(before).map((c) => c.i);
+  } else if (scenario === 'lockscreen-skip-in-window') {
+    // Car play, audio still on its way to the car, and the listener skips before the 1.5 s check: no rebuild of the old line
+    T.start(0);
+    await sleep(100);
+    H.pause();
+    await sleep(50);
+    lock.routeDelayMs = 600000;
+    H.play();
+    await sleep(300);
+    T.nextParagraph();                         // a new paragraph starts: a new session
+    const before = speakCalls.length;
+    await sleep(6500);
+    out.rebuilds = speakCalls.slice(before).map((c) => c.i);
   } else if (scenario === 'stall-hold-offline') {
     // Dead zone, page hidden, the line is on the phone but the tank read is slow: the silent hold must keep the audio alive
     sandbox.navigator.onLine = false;

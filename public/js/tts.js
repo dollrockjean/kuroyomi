@@ -769,12 +769,14 @@ const TTSEngine = {
     this.updateAudioUI();
     // Routing audio to CarPlay or Bluetooth can take a few seconds: at 1.5 s only an element that is still paused is
     // dead; one that says it plays but has not moved gets until 5 s
+    // A skip or any new paragraph in the meantime bumps the session: the check then belongs to a line that is gone
+    const session = this.playbackSessionId;
     setTimeout(() => {
-      if (!this.isPlaying || this.isPaused || this.isLoading) return;
+      if (this.playbackSessionId !== session || !this.isPlaying || this.isPaused || this.isLoading) return;
       if (a.paused) { rebuild('no progress'); return; }
       if (a.currentTime !== before || a.ended) return;
       setTimeout(() => {
-        if (!this.isPlaying || this.isPaused || this.isLoading) return;
+        if (this.playbackSessionId !== session || !this.isPlaying || this.isPaused || this.isLoading) return;
         if (a.paused || (a.currentTime === before && !a.ended)) rebuild('no progress');
       }, 3500);
     }, 1500);
@@ -908,7 +910,7 @@ const TTSEngine = {
         // Resumed by the OS itself (lock screen / notification play button): sync our state. Special states need the
         // full resume logic (chapter end, chapter still loading, device voice, silent hold loop).
         this.logEvent('play event while paused -> resuming');
-        if (this._resumeAtChapterEnd || this._advancing || this.isUsingDeviceVoice || this.audioElement.loop) {
+        if (this._resumeAtChapterEnd || this._advancing || this._needsReload || this.isUsingDeviceVoice || this.audioElement.loop) {
           this.resume();
         } else {
           this.isPaused = false;
@@ -2167,7 +2169,10 @@ const TTSEngine = {
             relayErr = new Error('offline');
             res = null;
           }
-          if (res && (res.status === 503 || res.status === 429) && busyTries < this.KOKORO_BUSY_RETRIES) {
+          // A Studio line that ran out of its time budget already cost the whole wait: asking again would cost it
+          // again, so it is not retried (handled below as busy, and as a dead PC when it keeps happening)
+          const outOfTime = !!(res && res.headers && res.headers.get && res.headers.get('X-BYoB-Out-Of-Time'));
+          if (res && (res.status === 503 || res.status === 429) && !outOfTime && busyTries < this.KOKORO_BUSY_RETRIES) {
             clearTimeout(timer);
             busyTries++;
             const ra = parseFloat((res.headers && res.headers.get && res.headers.get('Retry-After')) || '1');
@@ -2186,6 +2191,7 @@ const TTSEngine = {
             const e = new Error('HTTP ' + res.status);
             e.busy = (res.status === 503 || res.status === 429)
               && !(res.headers && res.headers.get && res.headers.get('X-BYoB-Engine'));
+            e.outOfTime = res.status === 503 && !!(res.headers && res.headers.get && res.headers.get('X-BYoB-Out-Of-Time'));
             throw e;
           }
           const blob = await res.blob();
@@ -2200,6 +2206,7 @@ const TTSEngine = {
           this.engineActive = actualEngine;
           if (actualEngine === 'kokoro') {
             this._pcFailStreak = 0;
+            this._pcOutOfTimeStreak = 0;
             if (engineHeader === 'kokoro-fallback') this.logEvent('Studio was busy, Kokoro read this line');
           } else {
             const fb = (res.headers && res.headers.get && res.headers.get('X-BYoB-Fallback')) || 'server returned Edge';
@@ -2217,7 +2224,16 @@ const TTSEngine = {
           const why = (err && err.name === 'AbortError')
             ? 'relay timeout (' + Math.round(relayTimeoutMs / 1000) + 's)'
             : ((err && err.message) || 'error');
-          if (err && err.busy) {
+          if (err && err.outOfTime) {
+            // Out of time: this line uses Edge, the PC stays the voice the first time. Twice in a row means a PC that
+            // is listed but too slow, which must not cost the whole wait on every line.
+            this._pcOutOfTimeStreak = (this._pcOutOfTimeStreak || 0) + 1;
+            if (this._pcOutOfTimeStreak >= 2) {
+              this.markKokoroDown('out of time twice in a row');
+            } else {
+              this.logEvent('PC voice ran out of time on this line, this paragraph uses Edge');
+            }
+          } else if (err && err.busy) {
             // Still busy after the retries: this one paragraph uses Edge, but the PC stays the voice.
             this.logEvent(`server still busy (${why}), this paragraph uses Edge`);
           } else if (relayErr || (err && err.name === 'AbortError')) {
