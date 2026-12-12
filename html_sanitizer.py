@@ -23,6 +23,9 @@ DROP_WITH_CONTENT = {
 # A close tag for one of these, opened before a skip began, proves the skipped element was never closed
 _BLOCK_CLOSE = {"p", "div", "li", "blockquote", "td", "th", "tr", "table", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6"}
 
+# If one of these is never closed at the top level, its text is given back as plain text at the end
+_RECOVER = {"iframe", "select", "title", "textarea"}
+
 _CLASS_OK = re.compile(r"^[A-Za-z0-9_\- ]{1,200}$")
 _ID_OK = re.compile(r"^[A-Za-z0-9_\-:.]{1,100}$")
 _DIGITS = re.compile(r"^[0-9]{1,9}$")
@@ -90,6 +93,8 @@ class _Sanitizer(HTMLParser):
         self.stack = []
         self.skip = 0
         self.skip_depth = 0  # len(stack) when the current skip began
+        self.skip_tag = None
+        self.pending = []  # escaped text seen directly inside the current skipped element
 
     # -- tags
     def handle_starttag(self, tag, attrs):
@@ -102,6 +107,8 @@ class _Sanitizer(HTMLParser):
             if tag not in VOID_TAGS:
                 self.skip = 1
                 self.skip_depth = len(self.stack)
+                self.skip_tag = tag
+                self.pending = []
             return
         if tag not in ALLOWED_TAGS:
             return  # unwrap: keep the text, lose the element
@@ -141,16 +148,22 @@ class _Sanitizer(HTMLParser):
     def handle_data(self, data):
         if not self.skip:
             self.out.append(html.escape(data, quote=False))
+        elif self.skip == 1 and self.skip_tag in _RECOVER:
+            self.pending.append(html.escape(data, quote=False))
 
     def handle_entityref(self, name):
-        if self.skip:
-            return
-        self.out.append(f"&{name};" if _ENTITY_NAME.match(name) else html.escape(f"&{name};", quote=False))
+        text = f"&{name};" if _ENTITY_NAME.match(name) else html.escape(f"&{name};", quote=False)
+        if not self.skip:
+            self.out.append(text)
+        elif self.skip == 1 and self.skip_tag in _RECOVER:
+            self.pending.append(text)
 
     def handle_charref(self, name):
-        if self.skip:
-            return
-        self.out.append(f"&#{name};" if _CHARREF.match(name) else html.escape(f"&#{name};", quote=False))
+        text = f"&#{name};" if _CHARREF.match(name) else html.escape(f"&#{name};", quote=False)
+        if not self.skip:
+            self.out.append(text)
+        elif self.skip == 1 and self.skip_tag in _RECOVER:
+            self.pending.append(text)
 
     # -- everything else is dropped
     def handle_comment(self, data):
@@ -173,6 +186,8 @@ def sanitize_html(raw_html):
     parser = _Sanitizer()
     parser.feed(_BARE_AMP.sub("&amp;", raw_html))
     parser.close()
+    if parser.skip and parser.skip_tag in _RECOVER and not parser.stack:
+        parser.out.extend(parser.pending)  # never closed at the top level: keep its text, not the tag
     while parser.stack:  # close anything left open so it cannot swallow the surrounding page
         parser.out.append(f"</{parser.stack.pop()}>")
     return "".join(parser.out)
