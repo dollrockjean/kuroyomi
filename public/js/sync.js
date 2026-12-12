@@ -557,7 +557,8 @@ const SyncService = {
     let pushed = 0, pulled = 0;
     // A save still waiting in the offline queue may carry this device's own clock: let the queue send it (it adds
     // client_now, so the server corrects a fast or slow clock) instead of pushing it here uncorrected.
-    const queued = new Set((Storage.getOfflineProgressQueue() || []).map(r => r && r.novel_id));
+    const queued = new Set((Storage.getOfflineProgressQueue() || [])
+      .filter(r => r && (!r.user_id || r.user_id === uid)).map(r => r.novel_id));
     if (queued.size) this.flushOfflineQueue();
     for (const n of (novels || [])) {
       if (!serverNovels.has(n.id)) continue;
@@ -602,7 +603,7 @@ const SyncService = {
             }
           }
         } catch (e) {}
-      } else if (remote && remoteTs > localTs + 1500) {
+      } else if (remote && remoteTs > localTs + 1500 && !queued.has(n.id)) {
         Storage.saveLocalProgress(n.id, {
           ...(local || {}),
           volumeId: remote.volume_id, chapterId: remote.chapter_id,

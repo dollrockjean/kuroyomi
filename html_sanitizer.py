@@ -211,11 +211,17 @@ def sanitize_html(raw_html):
         return ""
     parts = []
     src = raw_html
+    budget = 2 * len(raw_html) + 1024  # total source re-read by the recovery rounds: a few passes, never 64
     for _ in range(_MAX_RECOVER_ROUNDS):
         out, src = _run(src)
         parts.append(out)
         if src is None:
             break
-    else:
-        parts.append(html.escape(src, quote=False))  # absurdly nested: keep the rest as inert text
+        budget -= len(src)
+        if budget < 0:
+            break
+    if src is not None:
+        # Absurdly nested: keep the rest as inert text. It already had bare "&" turned into "&amp;", so undo
+        # entities first or "AT&T" would show as "AT&amp;T".
+        parts.append(html.escape(html.unescape(src), quote=False))
     return "".join(parts)

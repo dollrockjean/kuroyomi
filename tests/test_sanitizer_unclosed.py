@@ -65,5 +65,23 @@ class UnclosedDropElementTests(unittest.TestCase):
         self.assertIn("<p>ok</p>", out)
 
 
+class RecoveryCapAndCost(unittest.TestCase):
+    def test_cap_remainder_is_not_double_escaped(self):
+        out = sanitize_html("<title>" * 80 + "AT&T &mdash; done")
+        self.assertNotIn("&amp;amp;", out)
+        self.assertNotIn("&amp;mdash;", out)
+        self.assertNotIn("<title", out.lower())
+        self.assertIn("AT&amp;T", out)
+
+    def test_many_unclosed_tags_before_a_big_chapter_stay_cheap(self):
+        import time
+        big = "<title>" * 60 + ("<p>word word word</p>\n" * 40000)
+        t0 = time.time()
+        out = sanitize_html(big)
+        self.assertLess(time.time() - t0, 20)
+        self.assertNotIn("<title", out.lower())
+        self.assertIn("word word word", out)
+
+
 if __name__ == "__main__":
     unittest.main()

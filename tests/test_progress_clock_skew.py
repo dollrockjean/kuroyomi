@@ -115,6 +115,8 @@ class ClockSkewTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"client_now:\s*Date\.now\(\)", src)), 2)  # live save + queue replay
         self.assertIn("client_ts: localTs, saved_at: localTs / 1000", src)  # reconcile: stamp may already be server time
         self.assertIn("localTs > remoteTs + 1500 && !queued.has(n.id)", src)  # queued device-time saves go via the queue
+        self.assertIn("remoteTs > localTs + 1500 && !queued.has(n.id)", src)  # and are not overwritten by a pull first
+        self.assertIn("(!r.user_id || r.user_id === uid)", src)  # another account's leftover record does not block this book
         self.assertEqual(len(re.findall(r"fetch\('/api/progress'", src)), 3)
 
 
