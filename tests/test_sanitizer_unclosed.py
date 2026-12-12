@@ -34,6 +34,35 @@ class UnclosedDropElementTests(unittest.TestCase):
         out = sanitize_html("<iframe>&lt;b&gt;<img src=x onerror=alert(1)>")
         self.assertNotIn("<img", out)
         self.assertNotIn("<iframe", out)
+    def test_recovered_text_is_real_html(self):
+        for tag in ("iframe", "select", "title", "textarea"):
+            with self.subTest(tag=tag):
+                out = sanitize_html(f"<{tag}>x<p>Real &amp; text</p><p>Two</p>")
+                self.assertIn("<p>Real &amp; text</p>", out)
+                self.assertIn("<p>Two</p>", out)
+                self.assertNotIn("&lt;p&gt;", out)
+                self.assertNotIn("&amp;amp;", out)
+                self.assertNotIn(tag, out)
+
+    def test_recovered_multiline_start_tag(self):
+        out = sanitize_html("<p>a</p>\n<textarea\nname=x>\nhi<p>Two</p>")
+        self.assertEqual(out, "<p>a</p>\n\nhi<p>Two</p>")
+
+    def test_deeply_nested_unclosed(self):
+        import time
+        start = time.time()
+        out = sanitize_html("<textarea>" * 200 + "deep text<p>end</p>")
+        self.assertLess(time.time() - start, 5)
+        self.assertNotIn("<textarea", out)
+        self.assertIn("deep text", out)
+        self.assertNotIn("<script", sanitize_html("<textarea>" * 200 + "<script>x</script>"))
+
+    def test_recovered_event_handlers_removed(self):
+        out = sanitize_html("<textarea><img src=x onerror=alert(1)>")
+        self.assertNotIn("onerror", out)
+        out = sanitize_html("<title><img src='https://a/b.png' onerror=alert(1)><p>ok</p>")
+        self.assertNotIn("onerror", out)
+        self.assertIn("<p>ok</p>", out)
 
 
 if __name__ == "__main__":

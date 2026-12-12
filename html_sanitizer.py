@@ -94,7 +94,7 @@ class _Sanitizer(HTMLParser):
         self.skip = 0
         self.skip_depth = 0  # len(stack) when the current skip began
         self.skip_tag = None
-        self.pending = []  # escaped text seen directly inside the current skipped element
+        self.skip_pos = None  # (line, column) just after the start tag that began the current skip
 
     # -- tags
     def handle_starttag(self, tag, attrs):
@@ -108,7 +108,13 @@ class _Sanitizer(HTMLParser):
                 self.skip = 1
                 self.skip_depth = len(self.stack)
                 self.skip_tag = tag
-                self.pending = []
+                line, col = self.getpos()
+                text = self.get_starttag_text() or ""
+                nl = text.count("\n")
+                if nl:
+                    self.skip_pos = (line + nl, len(text) - text.rfind("\n") - 1)
+                else:
+                    self.skip_pos = (line, col + len(text))
             return
         if tag not in ALLOWED_TAGS:
             return  # unwrap: keep the text, lose the element
@@ -148,22 +154,16 @@ class _Sanitizer(HTMLParser):
     def handle_data(self, data):
         if not self.skip:
             self.out.append(html.escape(data, quote=False))
-        elif self.skip == 1 and self.skip_tag in _RECOVER:
-            self.pending.append(html.escape(data, quote=False))
 
     def handle_entityref(self, name):
         text = f"&{name};" if _ENTITY_NAME.match(name) else html.escape(f"&{name};", quote=False)
         if not self.skip:
             self.out.append(text)
-        elif self.skip == 1 and self.skip_tag in _RECOVER:
-            self.pending.append(text)
 
     def handle_charref(self, name):
         text = f"&#{name};" if _CHARREF.match(name) else html.escape(f"&#{name};", quote=False)
         if not self.skip:
             self.out.append(text)
-        elif self.skip == 1 and self.skip_tag in _RECOVER:
-            self.pending.append(text)
 
     # -- everything else is dropped
     def handle_comment(self, data):
@@ -179,15 +179,43 @@ class _Sanitizer(HTMLParser):
         pass
 
 
+_MAX_RECOVER_ROUNDS = 64
+
+
+def _offset(text, line, col):
+    """Absolute index of HTMLParser position (line, col); lines are counted by "\\n" only, like HTMLParser."""
+    idx = 0
+    for _ in range(line - 1):
+        idx = text.find("\n", idx) + 1
+    return idx + col
+
+
+def _run(raw_html):
+    """Sanitize once. Returns (output, rest): rest is the raw source after a never-closed top-level
+    iframe/select/title/textarea start tag (to be sanitized again as ordinary markup), else None."""
+    parser = _Sanitizer()
+    fed = _BARE_AMP.sub("&amp;", raw_html)
+    parser.feed(fed)
+    parser.close()
+    rest = None
+    if parser.skip and parser.skip_tag in _RECOVER and not parser.stack and parser.skip_pos:
+        rest = fed[_offset(fed, *parser.skip_pos):]  # raw source, so it parses the same on every Python version
+    while parser.stack:  # close anything left open so it cannot swallow the surrounding page
+        parser.out.append(f"</{parser.stack.pop()}>")
+    return "".join(parser.out), rest
+
+
 def sanitize_html(raw_html):
     """Return `raw_html` reduced to the allowlisted tags and attributes. Safe to apply repeatedly."""
     if not raw_html:
         return ""
-    parser = _Sanitizer()
-    parser.feed(_BARE_AMP.sub("&amp;", raw_html))
-    parser.close()
-    if parser.skip and parser.skip_tag in _RECOVER and not parser.stack:
-        parser.out.extend(parser.pending)  # never closed at the top level: keep its text, not the tag
-    while parser.stack:  # close anything left open so it cannot swallow the surrounding page
-        parser.out.append(f"</{parser.stack.pop()}>")
-    return "".join(parser.out)
+    parts = []
+    src = raw_html
+    for _ in range(_MAX_RECOVER_ROUNDS):
+        out, src = _run(src)
+        parts.append(out)
+        if src is None:
+            break
+    else:
+        parts.append(html.escape(src, quote=False))  # absurdly nested: keep the rest as inert text
+    return "".join(parts)
