@@ -11,6 +11,8 @@
 //   bad-line-keeps-voice  the PC voice cannot read one line: only that line uses Edge, the book stays on the PC voice
 //   cloud-down-asks-again  the voice cannot be reached and Device voice backup is off: ask again, never speak with the phone's voice
 //   device-ios          the phone's voice: late voice list, tap unlock, cancel-then-speak, not-allowed
+//   lockscreen-*        the real media-session handlers (car / lock screen) and the audio element's own events:
+//                       skip-offline, interrupted, route-delay, route-stuck, dead-element, nothing
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -45,24 +47,40 @@ function fakeFetch(url, opts) {
   return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'edge' }, blob: async () => new Blob([bytes]) });
 }
 
+// lockscreen-* scenarios: the audio element fires its events and can be told to behave like a car or a dead element
+const LOCK = /^lockscreen/.test(scenario);
+const lock = { routeDelayMs: 0, refusePlay: false, dead: false };
+
 // <audio>: play() resolves at once unless the scenario hangs it
 function fakeAudio() {
   let startedAt = 0;
   let base = 0;
+  const listeners = {};
+  // Fires like the real element: a moment after the call, never inside it
+  const emit = (type, delay) => {
+    if (!LOCK) return;
+    setTimeout(() => (listeners[type] || []).slice().forEach((fn) => { try { fn({ type }); } catch (e) { console.error(e); } }), delay || 0);
+  };
   const a = {
     paused: true, ended: false, loop: false, duration: NaN, src: '',
-    // Real audio moves while it plays; a hung play() never does
+    // Real audio moves while it plays; a hung play() never does; routing to a car can hold it still for a while
     get currentTime() {
-      if (a.paused || !startedAt || (scenario === 'play-hangs' && String(a.src).indexOf('blob:') === 0)) return base;
+      if (a.paused || !startedAt || Date.now() < startedAt || (scenario === 'play-hangs' && String(a.src).indexOf('blob:') === 0)) return base;
       return base + (Date.now() - startedAt) / 1000;
     },
     set currentTime(v) { base = v; if (!a.paused) startedAt = Date.now(); },
     playbackRate: 1, defaultPlaybackRate: 1, playsInline: false,
-    addEventListener: noop, removeEventListener: noop, load: noop,
-    pause() { base = a.currentTime; a.paused = true; },
+    addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener: (t, fn) => { listeners[t] = (listeners[t] || []).filter((f) => f !== fn); },
+    load: noop,
+    pause() { const was = a.paused; base = a.currentTime; a.paused = true; if (!was) emit('pause'); },
     play() {
-      if (a.paused) startedAt = Date.now();
+      if (LOCK && lock.refusePlay) { const e = new Error('refused'); e.name = 'NotAllowedError'; return Promise.reject(e); }
+      if (LOCK && lock.dead) return Promise.resolve();      // resolves, but nothing ever plays
+      const wasPaused = a.paused;
+      if (a.paused) startedAt = Date.now() + (LOCK ? lock.routeDelayMs : 0);
       a.paused = false;
+      if (wasPaused) { emit('play'); emit('playing', LOCK ? lock.routeDelayMs : 0); }
       a.plays = (a.plays || 0) + 1;
       if (scenario === 'play-hangs' && String(a.src).indexOf('blob:') === 0) return new Promise(noop);
       return Promise.resolve();
@@ -109,12 +127,24 @@ const paragraphs = {
   'device-ios': ['Phone voice line one.', 'Phone voice line two.'],
   'bad-line-keeps-voice': ['Placeholder line.'],
   'cloud-down-asks-again': ['The voice is down.', 'Second line.'],
+  'lockscreen-skip-offline': ['Line zero here.', 'Line one here.', 'Line two here.'],
+  'lockscreen-interrupted': ['Line zero here.', 'Line one here.'],
+  'lockscreen-route-delay': ['Line zero here.', 'Line one here.'],
+  'lockscreen-route-stuck': ['Line zero here.', 'Line one here.'],
+  'lockscreen-dead-element': ['Line zero here.', 'Line one here.'],
+  'lockscreen-nothing': [],
 }[scenario];
 const els = paragraphs.map((t) => ({
   innerText: t, textContent: t,
   classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
   scrollIntoView: noop, getAttribute: () => null, dataset: {},
 }));
+
+// navigator.mediaSession: remembers the handlers the app registers and the state it reports
+const mediaSession = {
+  handlers: {}, playbackState: 'none',
+  setActionHandler(action, fn) { mediaSession.handlers[action] = fn; },
+};
 
 const store = new Map();
 if (/device|ellipsis-device|fetch-hangs|play-hangs/.test(scenario)) store.set('byob_device_backup', '1');   // these scenarios are about the phone's own voice
@@ -131,7 +161,7 @@ const sandbox = {
     body: { appendChild: noop }, hidden: false,
     documentElement: { scrollHeight: 1000 },
   },
-  navigator: { onLine: scenario !== 'ellipsis-device', userAgent: 'node', mediaSession: null },
+  navigator: { onLine: scenario !== 'ellipsis-device', userAgent: 'node', mediaSession },
   localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
   Storage: { getUserId: () => 'usr_test', getLocalSettings: () => ({}), setLocalSettings: noop },
   fetch: fakeFetch,
@@ -147,10 +177,22 @@ vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(ttsPath, 'utf8'), sandbox, { filename: 'tts.js' });
 
 const T = win.TTSEngine;
+// lockscreen-* keep the real updateAudioUI and setupMediaSession, and bind the element's real event handlers
 for (const k of ['updateAudioUI', 'showBadge', 'openAudiobookModal', 'updateMediaSessionMetadata',
   'updateAudiobookModalContent', 'showAudiobookLoading', 'updateEngineUI', 'preloadNextChapter',
-  'clearHighlight', 'highlightWordAtIndex', 'setupMediaSession']) T[k] = noop;
+  'clearHighlight', 'highlightWordAtIndex', 'setupMediaSession']) {
+  if (LOCK && (k === 'updateAudioUI' || k === 'setupMediaSession')) continue;
+  T[k] = noop;
+}
 T.refreshParagraphs = () => { T.paragraphs = els; };
+const speakCalls = [];     // every speakParagraph(index) and when
+if (LOCK) {
+  const realSpeak = T.speakParagraph;
+  T.speakParagraph = function (i) { speakCalls.push({ i, t: Date.now() }); return realSpeak.call(this, i); };
+  T.bindAudioElementEvents();
+  T.setupMediaSession();
+}
+const H = mediaSession.handlers;
 T.engineMode = 'edge';
 const events = [];
 T.logEvent = (m) => events.push(m);
@@ -235,6 +277,57 @@ async function tick(n, ms) {
     out.fetchCount = fetched.length;
     out.retryLogged = events.some((e) => /asking again/.test(e));
     out.stillPlaying = T.isPlaying && !T.isPaused;
+  } else if (scenario === 'lockscreen-skip-offline') {
+    // Paused at line 0, the car's next button, then play: the skip must not be lost
+    T.start(0);
+    await sleep(100);
+    H.pause();
+    await sleep(50);
+    sandbox.navigator.onLine = false;       // nothing can be fetched for line 1 while paused
+    H.nexttrack();
+    out.indexAfterSkip = T.currentIndex;
+    const before = speakCalls.length;
+    H.play();
+    await sleep(300);
+    out.indexAfterPlay = T.currentIndex;
+    out.spokeAfterPlay = speakCalls.slice(before).map((c) => c.i);
+  } else if (scenario === 'lockscreen-interrupted') {
+    // The phone or the car's Bluetooth takes the audio while the page is hidden, and the retry cannot play yet
+    T.start(0);
+    await sleep(700);                         // past the quiet window speakParagraph opens
+    out.stateWhilePlaying = mediaSession.playbackState;
+    sandbox.document.hidden = true;
+    lock.refusePlay = true;
+    T.audioElement.pause();
+    await sleep(600);                         // the pause is judged after 250 ms
+    out.stateWhileRetrying = mediaSession.playbackState;
+    out.isPaused = T.isPaused;
+    lock.refusePlay = false;
+    await T.audioElement.play();              // the retry (or anything else) gets the audio back
+    await sleep(100);
+    out.stateAfterPlay = mediaSession.playbackState;
+  } else if (/^lockscreen-(route-delay|route-stuck|dead-element)$/.test(scenario)) {
+    // Pause, then the car's play. route-delay: audio takes 3 s to reach the car. route-stuck: it never arrives
+    // but the element says it is playing. dead-element: play() resolves and the element stays paused.
+    T.start(0);
+    await sleep(100);
+    H.pause();
+    await sleep(50);
+    if (scenario === 'lockscreen-route-delay') lock.routeDelayMs = 3000;
+    if (scenario === 'lockscreen-route-stuck') lock.routeDelayMs = 600000;
+    if (scenario === 'lockscreen-dead-element') lock.dead = true;
+    const before = speakCalls.length;
+    const t0 = Date.now();
+    H.play();
+    await sleep(scenario === 'lockscreen-dead-element' ? 2200 : 6500);
+    out.rebuilds = speakCalls.slice(before).map((c) => ({ i: c.i, at: c.t - t0 }));
+    out.audioMoved = T.audioElement.currentTime > 0;
+  } else if (scenario === 'lockscreen-nothing') {
+    // Play pressed with nothing to read: start() returns at once, so the lock screen must not claim "playing"
+    H.play();
+    await sleep(50);
+    out.isPlaying = T.isPlaying;
+    out.playbackState = mediaSession.playbackState;
   } else if (scenario === 'device-ios') {
     // 1. Voices arrive late, through voiceschanged
     T.init(noop);

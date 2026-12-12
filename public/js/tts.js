@@ -709,6 +709,9 @@ const TTSEngine = {
     if (this._interruptTries >= 40) return false;
     this._interruptTries++;
     this.logEvent(`audio paused by the system while backgrounded, retry ${this._interruptTries}`);
+    // Tell the car the truth, or its single play/pause button sends "pause" and the first press does nothing;
+    // the element's 'playing' event puts it back (updateAudioUI)
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
     clearTimeout(this._interruptTimer);
     const a = this.audioElement;
     const attempt = () => {
@@ -744,7 +747,7 @@ const TTSEngine = {
     this._interruptTries = 0;
     if (!this.isPlaying) { this.start(); return; }
     const a = this.audioElement;
-    const special = this._resumeAtChapterEnd || this._advancing || this.isUsingDeviceVoice || a.loop ||
+    const special = this._resumeAtChapterEnd || this._advancing || this._needsReload || this.isUsingDeviceVoice || a.loop ||
       !a.src || a.src === window.location.href;
     if (special) { this.resume(); return; }
     if (this.isPaused) {
@@ -760,9 +763,16 @@ const TTSEngine = {
     const p = a.play();
     if (p && p.catch) p.catch((e) => rebuild(e && e.name ? e.name : 'refused'));
     this.updateAudioUI();
+    // Routing audio to CarPlay or Bluetooth can take a few seconds: at 1.5 s only an element that is still paused is
+    // dead; one that says it plays but has not moved gets until 5 s
     setTimeout(() => {
       if (!this.isPlaying || this.isPaused || this.isLoading) return;
-      if (a.paused || (a.currentTime === before && !a.ended)) rebuild('no progress');
+      if (a.paused) { rebuild('no progress'); return; }
+      if (a.currentTime !== before || a.ended) return;
+      setTimeout(() => {
+        if (!this.isPlaying || this.isPaused || this.isLoading) return;
+        if (a.paused || (a.currentTime === before && !a.ended)) rebuild('no progress');
+      }, 3500);
     }, 1500);
   },
 
@@ -871,6 +881,15 @@ const TTSEngine = {
     if (this._onPauseHandler) {
       this.audioElement.removeEventListener('pause', this._onPauseHandler);
     }
+    if (this._onPlayingHandler) {
+      this.audioElement.removeEventListener('playing', this._onPlayingHandler);
+    }
+
+    // Sound is really coming out: bring the lock screen's state (set to paused while an interruption is retried) back
+    this._onPlayingHandler = () => {
+      if (this.isPlaying && !this.isPaused) this.updateAudioUI();
+    };
+    this.audioElement.addEventListener('playing', this._onPlayingHandler);
 
     this._onPlayHandler = () => {
       clearTimeout(this._pauseTimer);
@@ -3834,7 +3853,7 @@ const TTSEngine = {
     const guard = (action, set) => { try { set(); } catch (e) { console.warn('MediaSession handler error:', action, e); } };
     guard('play', () => ms.setActionHandler('play', () => {
       this.mediaPlay();
-      ms.playbackState = 'playing';
+      this.updateAudioUI();       // from the real state: start() may have had nothing to play
     }));
     guard('pause', () => ms.setActionHandler('pause', () => {
       this.logEvent('car/lock-screen pause');
