@@ -19,7 +19,8 @@ const path = require('path');
 const vm = require('vm');
 
 const scenario = process.argv[2];
-const ttsPath = path.join(__dirname, '..', 'public', 'js', 'tts.js');
+// TTS_JS_PATH loads another copy of tts.js (for example `git show HEAD:public/js/tts.js > somewhere`) to check a fix fails before it
+const ttsPath = process.env.TTS_JS_PATH ? path.resolve(process.env.TTS_JS_PATH) : path.join(__dirname, '..', 'public', 'js', 'tts.js');
 const noop = () => {};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -30,7 +31,7 @@ function fakeFetch(url, opts) {
   const text = u.searchParams.get('text');
   fetched.push(text);
   if (scenario === 'cloud-down-asks-again') return Promise.resolve({ ok: false, status: 502, headers: { get: () => null }, blob: async () => new Blob([]) });
-  if (scenario === 'fetch-hangs' && text.indexOf('Stuck') === 0) {
+  if ((scenario === 'fetch-hangs' || /^stall-(throttled|timeupdate)$/.test(scenario)) && text.indexOf('Stuck') === 0) {
     return new Promise((_res, rej) => {
       // Only our own abort can end it, and the line timeout must not wait for that
       if (opts && opts.signal) opts.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; rej(e); });
@@ -48,7 +49,7 @@ function fakeFetch(url, opts) {
 }
 
 // lockscreen-* scenarios: the audio element fires its events and can be told to behave like a car or a dead element
-const LOCK = /^lockscreen/.test(scenario);
+const LOCK = /^(lockscreen|stall)/.test(scenario);
 const lock = { routeDelayMs: 0, refusePlay: false, dead: false };
 
 // <audio>: play() resolves at once unless the scenario hangs it
@@ -133,6 +134,12 @@ const paragraphs = {
   'lockscreen-route-stuck': ['Line zero here.', 'Line one here.'],
   'lockscreen-dead-element': ['Line zero here.', 'Line one here.'],
   'lockscreen-nothing': [],
+  'stall-hold-offline': ['Line zero here.', 'Line one here.'],
+  'stall-tank-hangs': ['Line zero here.', 'Line one here.'],
+  'stall-throttled': ['Stuck line here.', 'After the stuck line.'],
+  'stall-timeupdate': ['Stuck line here.', 'After the stuck line.'],
+  'stall-loading-pause': ['Line zero here.', 'Line one here.'],
+  'stall-giveup': ['Line zero here.', 'Line one here.'],
 }[scenario];
 const els = paragraphs.map((t) => ({
   innerText: t, textContent: t,
@@ -153,6 +160,22 @@ const win = {
   location: { href: 'https://byob.test/' }, scrollY: 0,
   speechSynthesis: synth,
 };
+// stall-* scenarios: a clock that can be pushed forward (a throttled, frozen or thawed page) and a fake phone tank
+const skew = { ms: 0 };
+class SkewDate extends Date { static now() { return super.now() + skew.ms; } }
+const toasts = [];
+const tankNotes = [];
+if (/^stall-/.test(scenario)) {
+  win.App = { showToast: (m) => toasts.push(m) };
+  win.AudioTank = {
+    disabled: false, _ready: Promise.resolve(), _putFailures: 0, LOW_SECONDS: 60,
+    has: () => scenario === 'stall-hold-offline' || scenario === 'stall-tank-hangs',
+    get: () => new Promise(noop),            // IndexedDB after a lock: never answers, never errors
+    put: () => Promise.resolve(), markPlayed: noop, recordListen: noop,
+    currentFillMode: () => 'off', target: () => 0,
+    notify: (title, body) => tankNotes.push(title),
+  };
+}
 const sandbox = {
   window: win,
   document: {
@@ -166,7 +189,7 @@ const sandbox = {
   Storage: { getUserId: () => 'usr_test', getLocalSettings: () => ({}), setLocalSettings: noop },
   fetch: fakeFetch,
   AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
-  console: { log: noop, warn: noop, error: noop }, URL, Blob, Date, Math, JSON, Promise, Set, Map, Uint8Array,
+  console: { log: noop, warn: noop, error: noop }, URL, Blob, Date: /^stall-/.test(scenario) ? SkewDate : Date, Math, JSON, Promise, Set, Map, Uint8Array,
   performance: { now: () => Date.now() },
   Audio: fakeAudio,
   SpeechSynthesisUtterance: Utterance,
@@ -328,6 +351,74 @@ async function tick(n, ms) {
     await sleep(50);
     out.isPlaying = T.isPlaying;
     out.playbackState = mediaSession.playbackState;
+  } else if (scenario === 'stall-hold-offline') {
+    // Dead zone, page hidden, the line is on the phone but the tank read is slow: the silent hold must keep the audio alive
+    sandbox.navigator.onLine = false;
+    sandbox.document.hidden = true;
+    T.start(0);
+    await sleep(300);
+    out.loop = T.audioElement.loop;
+    out.isLoading = T.isLoading;
+    out.playing = !T.audioElement.paused;
+  } else if (scenario === 'stall-tank-hangs') {
+    // The tank's get() never answers: it must be treated as a miss and the line fetched from the network
+    T.TANK_READ_TIMEOUT_MS = 300;
+    T.start(0);
+    await sleep(1500);
+    out.fetched = fetched;
+    out.pending = T.pendingFetches.size;
+    out.isLoading = T.isLoading;
+    out.playing = !T.audioElement.paused && String(T.audioElement.src).indexOf('blob:') === 0;
+  } else if (scenario === 'stall-throttled') {
+    // Timers throttled to one a minute: every watchdog tick stands for 60 s of real time
+    T.start(0);
+    await sleep(100);
+    let ticks = 0;
+    while (ticks < 8 && T.currentIndex === 0) {
+      skew.ms += 60000;
+      T.checkHealth();
+      await sleep(20);
+      ticks++;
+    }
+    out.ticks = ticks;
+    out.index = T.currentIndex;
+  } else if (scenario === 'stall-timeupdate') {
+    // Timers are frozen, but the silent loop still fires timeupdate: that alone must get the stuck line skipped
+    T.start(0);
+    await sleep(100);
+    let calls = 0;
+    while (calls < 8 && T.currentIndex === 0) {
+      skew.ms += 60000;
+      try { T._onTimeUpdateHandler(); } catch (e) { out.handlerError = String(e && e.message); }
+      await sleep(20);
+      calls++;
+    }
+    out.calls = calls;
+    out.index = T.currentIndex;
+  } else if (scenario === 'stall-loading-pause') {
+    // The system pauses the silent hold while a download is under way (hidden page)
+    sandbox.document.hidden = true;
+    T.isPlaying = true; T.isPaused = false; T.isLoading = true;
+    T.audioElement.loop = true;
+    T.audioElement.paused = true;
+    T._ignorePauseUntil = 0;
+    T._onPauseHandler();
+    await sleep(500);
+    out.recovery = events.filter((e) => /paused by the system while backgrounded/.test(e)).length;
+  } else if (scenario === 'stall-giveup') {
+    // Forty failed tries to get the audio back: it must pause with a message, not sit there silently
+    T.start(0);
+    await sleep(100);
+    T._interruptSince = Date.now();
+    T._interruptTries = 39;
+    lock.refusePlay = true;
+    T.audioElement.pause();
+    T.tryRecoverFromInterruption(T.playbackSessionId);
+    await sleep(100);
+    out.isPaused = T.isPaused;
+    out.events = events.filter((e) => /PAUSED: Audio was interrupted/.test(e));
+    out.toasts = toasts;
+    out.notified = tankNotes;
   } else if (scenario === 'device-ios') {
     // 1. Voices arrive late, through voiceschanged
     T.init(noop);

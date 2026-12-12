@@ -288,7 +288,9 @@ const TTSEngine = {
   // Called from the watchdog tick. Returns true when the current line has been stuck past its budget.
   lineTimedOut() {
     const now = Date.now();
-    const step = Math.min(5000, Math.max(0, now - (this._lineTickAt || now)));
+    // Android throttles timers to one a minute after a while hidden, so a tick can stand for much more than 5 s; not
+    // more than 30 s, so a page thawed after a long freeze does not skip a line at once
+    const step = Math.min(30000, Math.max(0, now - (this._lineTickAt || now)));
     this._lineTickAt = now;
     if (!this.isPlaying || this.isPaused || this._advancing || this._lineIndex !== this.currentIndex) return false;
     if (this.isUsingDeviceVoice) {
@@ -725,8 +727,10 @@ const TTSEngine = {
         }).catch(() => {
           if (this._interruptTries >= 40) {
             this.logEvent('gave up resuming after system pause');
-            this.isPaused = true;
-            this.updateAudioUI();
+            this.pauseWithReason('Audio was interrupted.');
+            if (window.AudioTank && typeof window.AudioTank.notify === 'function') {
+              window.AudioTank.notify('Read aloud paused', 'Audio was interrupted. Open the app and tap play to continue.');
+            }
             return;
           }
           this._interruptTries++;
@@ -921,7 +925,12 @@ const TTSEngine = {
       const sessionAtPause = this.playbackSessionId;
       this._pauseTimer = setTimeout(() => {
         const a = this.audioElement;
-        if (this.playbackSessionId !== sessionAtPause || !this.isPlaying || this.isPaused || this.isLoading) return;
+        if (this.playbackSessionId !== sessionAtPause || !this.isPlaying || this.isPaused) return;
+        if (this.isLoading) {
+          // The silent hold was paused by the system during a download (a navigation prompt, Siri): get it going
+          if (document.hidden && a.loop && a.paused) this.tryRecoverFromInterruption(sessionAtPause);
+          return;
+        }
         if (!a.paused) return;
         const nearEnd = a.ended || (isFinite(a.duration) && a.duration > 0 && a.duration - a.currentTime < 0.6);
         if (nearEnd) {
@@ -945,6 +954,12 @@ const TTSEngine = {
     };
 
     this._onTimeUpdateHandler = () => {
+      // The silent loop keeps firing this while the OS throttles the watchdog's timer, so it checks health too
+      const nowMs = Date.now();
+      if (nowMs - (this._timeUpdateHealthAt || 0) >= 2000) {
+        this._timeUpdateHealthAt = nowMs;
+        this.checkHealth();
+      }
       this.syncChainPosition();
       this.syncWordHighlight();
       this.trackListening();
@@ -2093,14 +2108,14 @@ const TTSEngine = {
       // 0. The phone tank: audio saved earlier, no network at all. A dead zone drops the PC for a
       // moment and turns the next keys into Edge keys, so the PC's own copy is looked for too.
       if (tank) {
-        if (tank._ready) { try { await tank._ready; } catch (e) {} }
+        if (tank._ready) { try { await this.tankWait(tank._ready); } catch (e) {} }
         const tries = [[cacheKey, engine]];
         if (engine === 'edge' && this.engineMode !== 'edge') tries.push([this.cacheKeyFor(text, voiceId, pVal, 'kokoro'), 'kokoro']);
         for (const [key, eng] of tries) {
           if (!tank.has(key)) continue;
           if (tankOnly) { this.pendingFetches.delete(cacheKey); return ''; }
           if (this.blobCache.has(key)) { this.pendingFetches.delete(cacheKey); return this.blobCache.get(key); }
-          const saved = await tank.get(key);
+          const saved = await this.tankWait(tank.get(key));      // a read that never answers is a miss
           if (!saved) continue;
           const blobUrl = await storeBlob(saved, key, true);
           tank.markPlayed(key);
@@ -2260,7 +2275,21 @@ const TTSEngine = {
     })();
 
     this.pendingFetches.set(cacheKey, fetchPromise);
-    return await fetchPromise;
+    try {
+      return await fetchPromise;
+    } finally {
+      // Every path ends here, so a line can never stay "pending" and block the ones after it
+      if (this.pendingFetches.get(cacheKey) === fetchPromise) this.pendingFetches.delete(cacheKey);
+    }
+  },
+
+  // iOS IndexedDB after a lock can fire neither success nor error: resolve null (a miss) instead of waiting forever
+  TANK_READ_TIMEOUT_MS: 2000,
+  tankWait(promise) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.logEvent('phone tank read timed out, treating it as a miss'); resolve(null); }, this.TANK_READ_TIMEOUT_MS);
+      Promise.resolve(promise).then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+    });
   },
 
   async testVoice() {
@@ -2881,8 +2910,10 @@ const TTSEngine = {
     this.updateAudioUI();
     this.updateMediaSessionMetadata();
 
+    // Offline too: the line may still be on the phone (a slow tank read at a chapter boundary in a dead zone), and
+    // silent audio is what keeps the phone from suspending the page while it is fetched
+    if (!isCached) this.holdAudioSession();
     if (!isCached && navigator.onLine) {
-      this.holdAudioSession();
       this.showAudiobookLoading();
     } else {
       this.updateAudiobookModalContent();
