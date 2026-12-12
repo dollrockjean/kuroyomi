@@ -194,6 +194,29 @@ const scenarios = {
     return { chapterId: local.chapterId, savedAt: local.savedAt };
   },
 
+  // A refused save whose spot is still the local one: its device-clock stamp (here far "newer" than the winner)
+  // must be re-stamped just older than the server's winner, so it is never pushed over the newer spot.
+  async 'refused-restamp'() {
+    const viaQueue = process.argv[3] === 'queue';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    ctx.fetch = async () => jsonRes({ success: true, applied: false, updated_at: 5000 });
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'c8', paragraphIndex: 5, scrollPercent: 50, savedAt: 5180000 }, 'u1');
+    const rec = { user_id: 'u1', novel_id: 'n', chapter_id: 'c8', paragraph_index: 5, scroll_percent: 50, seq: 1, client_ts: 5180000, queued_at: 1 };
+    if (viaQueue) {
+      S.setOfflineProgressQueue([rec]);
+      await Sync.flushOfflineQueue();
+    } else {
+      Sync._syncSeq = 1;
+      Sync.lastPendingProgress = rec;
+      Sync.flushPendingSync();
+    }
+    await tick(20);
+    const local = S.getLocalProgress('n', 'u1');
+    return { chapterId: local.chapterId, paragraphIndex: local.paragraphIndex, savedAt: local.savedAt };
+  },
+
   // Library-open reconcile. mode: refused | accepted | newer-remote
   async 'reconcile'() {
     const mode = process.argv[3];

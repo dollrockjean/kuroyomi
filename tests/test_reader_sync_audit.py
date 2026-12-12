@@ -66,6 +66,16 @@ class ReaderSyncAuditTests(unittest.TestCase):
         self.assertEqual(res["chapterId"], "mine")
         self.assertEqual(res["savedAt"], 1000)
 
+    def test_refused_save_is_restamped_older_than_the_servers_winner(self):
+        # Phone clock 3 min fast: the refused spot was stamped 5180 s, the server's winner is 5000 s. Left alone,
+        # the next library open would push the phone's older spot over the PC's newer one.
+        for mode in ("live", "queue"):
+            with self.subTest(mode=mode):
+                res = run("refused-restamp", mode)
+                self.assertEqual(res["chapterId"], "c8")
+                self.assertEqual(res["paragraphIndex"], 5)
+                self.assertLess(res["savedAt"], 5000 * 1000 - 1500, "refused spot still looks newer than the winner")
+
     def test_accepted_save_still_updates_local_progress(self):
         res = run("applied-false", "true")
         self.assertEqual(res["chapterId"], "rejected")

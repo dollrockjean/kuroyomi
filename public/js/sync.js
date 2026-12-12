@@ -382,6 +382,8 @@ const SyncService = {
                 savedAt: Math.round(data.updated_at * 1000)
               }, record.user_id);
             }
+          } else if (data.updated_at && data.applied === false) {
+            this.demoteRefusedLocal(record, record.user_id, data.updated_at);
           }
         }
       }).catch(e => {
@@ -392,6 +394,22 @@ const SyncService = {
     } catch (e) {
       Storage.queueOfflineProgress(record);
     }
+  },
+
+  // A save the server refused as stale: the server holds a newer spot. Local still carries this device's own clock
+  // stamp, which can look newer than the winner (a fast phone clock) and would then be pushed over it at the next
+  // library or book open. Re-stamp it in server time, just older than the winner, so the newer spot is pulled.
+  demoteRefusedLocal(record, uid, updatedAt) {
+    try {
+      if (!record || !updatedAt) return;
+      const cur = Storage.getLocalProgress(record.novel_id, uid);
+      // Only the spot that was refused: if the reader has moved on since, that newer local save stands.
+      if (!cur || cur.chapterId !== record.chapter_id
+        || (cur.paragraphIndex || 0) !== (record.paragraph_index || 0)) return;
+      const olderThanWinner = Math.round(updatedAt * 1000) - 2000;
+      if ((cur.savedAt || 0) <= olderThanWinner) return;
+      Storage.saveLocalProgress(record.novel_id, { ...cur, savedAt: olderThanWinner }, uid);
+    } catch (e) { console.warn('Could not re-stamp a refused progress save:', e); }
   },
 
   async flushOfflineQueue() {
@@ -439,6 +457,8 @@ const SyncService = {
                 ...(record.extraMeta || {}),
                 savedAt: Math.round(data.updated_at * 1000)
               }, uid);
+            } else if (data.updated_at && data.applied === false) {
+              this.demoteRefusedLocal(record, uid, data.updated_at);
             }
           }
         } catch (e) {
