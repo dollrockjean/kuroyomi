@@ -85,6 +85,8 @@ def _decode_rfc5987(value):
         return None
     charset, _, encoded = parts
     try:
+        import codecs
+        codecs.lookup(charset or "utf-8")  # an unknown charset is malformed even when nothing needs decoding
         return unquote(encoded, encoding=charset or "utf-8", errors="strict")
     except (LookupError, UnicodeDecodeError):
         return None

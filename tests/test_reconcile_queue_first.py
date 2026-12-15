@@ -32,6 +32,15 @@ class ReconcileQueueFirstTests(unittest.TestCase):
         self.assertEqual(res["chapterId"], "mine", "the server's older spot was pulled over an unsent save")
         self.assertEqual(res["result"], {"pushed": 0, "pulled": 0})
 
+    def test_flush_that_throws_still_reads_state_and_does_not_pull_over_the_queued_book(self):
+        res = run("reconcile-flush-throws")
+        self.assertEqual(res["stateCalls"], 1, "reconcile gave up when the flush threw")
+        self.assertEqual(res["chapterId"], "mine", "the server spot was pulled over a queued save")
+        self.assertEqual(res["queued"], 1)
+        self.assertEqual(res["result"], {"pushed": 0, "pulled": 0})
+        self.assertEqual(res["posts"], 0)
+
+
 
 if __name__ == "__main__":
     unittest.main()

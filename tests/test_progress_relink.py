@@ -47,5 +47,76 @@ class ProgressRelinkTests(unittest.TestCase):
         self.assertEqual(res["registerCalls"], 0)
 
 
+@unittest.skipIf(NODE is None, "node is not installed on this machine")
+class RelinkGapTests(unittest.TestCase):
+    """Added 2026-12-15 (test-gap burn): settings 401, live 401 with the badge, reconcile push 401, relink edges."""
+
+    def test_settings_401_relinks_once_and_sends_again(self):
+        res = run("settings-401", "ok")
+        self.assertEqual(res["registerCalls"], 1)
+        self.assertEqual(res["settingsPosts"], 2)
+        self.assertEqual(res["localTheme"], "mine-theme")
+
+    def test_settings_401_with_failed_relink_keeps_local_and_adopts_nothing(self):
+        res = run("settings-401", "fail")
+        self.assertEqual(res["registerCalls"], 1)
+        self.assertEqual(res["settingsPosts"], 1)
+        self.assertFalse(res["adopted"], "the 401 body must never be adopted")
+        self.assertEqual(res["localTheme"], "mine-theme")
+
+    def test_live_save_401_with_failed_relink_is_queued_and_badge_says_local_only(self):
+        res = run("live-401", "fail")
+        self.assertEqual(res["queueLen"], 1)
+        self.assertEqual(res["progressPosts"], 1)
+        self.assertEqual(res["registerCalls"], 1)
+        self.assertEqual(res["label"], "LOCAL ONLY")
+
+    def test_live_save_401_then_relink_ok_ends_synced_not_local_only(self):
+        res = run("live-401", "ok")
+        self.assertIn(res["label"], ("SYNCED", "SAVED"))
+        self.assertEqual(res["queueLen"], 0)
+        self.assertEqual(res["progressPosts"], 2)
+
+    def test_reconcile_push_401_relinks_and_pushes(self):
+        res = run("reconcile-push-401", "ok")
+        self.assertEqual(res["result"]["pushed"], 1)
+        self.assertEqual(res["registerCalls"], 1)
+
+    def test_reconcile_push_401_with_failed_relink_pushes_nothing_and_keeps_spot(self):
+        res = run("reconcile-push-401", "fail")
+        self.assertEqual(res["result"], {"pushed": 0, "pulled": 0})
+        self.assertEqual(res["chapterId"], "mine")
+        self.assertEqual(res["savedAt"], 9000000)
+
+    def test_simultaneous_401_triggers_share_one_relink(self):
+        self.assertEqual(run("relink-edges", "simultaneous")["registerCalls"], 1)
+
+    def test_register_answering_success_false_is_not_a_relink(self):
+        res = run("relink-edges", "success-false")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["storedKey"], "KEY-AAAA-BBBB")
+
+    def test_register_answering_invalid_json_is_not_a_relink_and_keeps_the_key(self):
+        res = run("relink-edges", "bad-json")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["storedKey"], "KEY-AAAA-BBBB")
+        self.assertEqual(res["currentSyncKey"], "KEY-AAAA-BBBB")
+
+    def test_register_fetch_throwing_is_not_a_relink(self):
+        self.assertFalse(run("relink-edges", "throws")["ok"])
+
+    def test_queue_of_two_all_401_is_sent_after_relink(self):
+        res = run("queue2-401", "ok")
+        self.assertEqual(res["sent"], ["a", "b"])
+        self.assertEqual(res["queued"], [])
+        self.assertEqual(res["registerCalls"], 1)
+
+    def test_queue_of_two_all_401_with_failed_relink_loses_nothing_and_no_strikes(self):
+        res = run("queue2-401", "fail")
+        self.assertEqual(res["queued"], ["a", "b"])
+        self.assertEqual(res["tries"], [0, 0])
+        self.assertEqual(res["registerCalls"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

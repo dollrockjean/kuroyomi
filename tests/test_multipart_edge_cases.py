@@ -63,5 +63,23 @@ class MultipartEdgeCases(unittest.TestCase):
         self.assertEqual(form["file"].filename, "e.epub")
 
 
+    def test_malformed_filename_star_falls_back_to_the_plain_filename(self):
+        for bad in ("UTF-8abc.epub",            # no quotes part
+                    "nosuchcharset''%41.epub",  # unknown charset (needs a % escape: unquote never opens the codec otherwise)
+                    "UTF-8''%FF%FE.epub"):      # bad percent bytes for the charset
+            with self.subTest(bad=bad):
+                p = _build(b"xyz", ('form-data; name="file"; filename="plain.epub"; filename*=' + bad).encode("latin-1"))
+                form = _parse(p, "multipart/form-data; boundary=xyz")
+                self.assertEqual(form["file"].filename, "plain.epub")
+                self.assertEqual(form["file"].file.read(), b"DATA")
+
+
+class UnknownCharsetTests(unittest.TestCase):
+    def test_unknown_charset_without_escapes_falls_back_to_plain_filename(self):
+        import multipart_compat
+        self.assertIsNone(multipart_compat._decode_rfc5987("nosuchcharset''a.epub"))
+        self.assertEqual(multipart_compat._decode_rfc5987("UTF-8''plain.epub"), "plain.epub")
+
+
 if __name__ == "__main__":
     unittest.main()

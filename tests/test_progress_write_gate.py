@@ -165,6 +165,38 @@ class ProgressWriteGateTests(unittest.TestCase):
         status, _ = self.call("/api/settings", {"font_size": 18})
         self.assertEqual(status, 400)
 
+    # ---- added 2026-12-15 (test-gap burn)
+    def test_progress_with_a_non_string_user_id_is_refused_and_nothing_changes(self):
+        before = self.stored_progress(self.owner["user"])
+        for bad in ([self.owner["user"]], 12345, {"id": self.owner["user"]}):
+            status, _ = self.call("/api/progress", self.progress_body(bad, 2, paragraph_index=98))
+            self.assertIn(status, (400, 401), "user_id %r was not refused" % (bad,))
+            self.assertEqual(self.stored_progress(self.owner["user"]), before)
+
+    def test_settings_with_a_non_string_user_id_is_refused(self):
+        self.assertEqual(self.call("/api/settings", {"user_id": self.owner["user"], "font_size": 24}, token=self.owner["token"])[0], 200)
+        for bad in ([self.owner["user"]], 12345):
+            status, _ = self.call("/api/settings", {"user_id": bad, "font_size": 33})
+            self.assertIn(status, (400, 401), "user_id %r was not refused" % (bad,))
+        self.assertEqual(self.stored_font(self.owner["user"]), 24)
+
+    def test_settings_for_user_id_guest_skips_the_gate(self):
+        # Pinned current behaviour (server.py: target "guest" is never checked): guest has no owner to prove.
+        status, _ = self.call("/api/settings", {"user_id": "guest", "font_size": 19})
+        self.assertEqual(status, 200)
+
+    def test_open_writes_switch_values(self):
+        owner = self.owner["user"]
+        for value, expected in (("", 401), ("0", 401), ("false", 401), ("TRUE", 200), (" yes ", 200)):
+            with self.subTest(value=value):
+                os.environ["BYOB_OPEN_PROGRESS_WRITES"] = value
+                try:
+                    status, _ = self.call("/api/progress", self.progress_body(owner, 1, paragraph_index=5))
+                finally:
+                    os.environ.pop("BYOB_OPEN_PROGRESS_WRITES", None)
+                self.assertEqual(status, expected)
+
+
     # ---- volume (12-11 audit: phantom volume)
     def test_wrong_or_missing_volume_id_uses_the_chapters_own_volume(self):
         def volumes():

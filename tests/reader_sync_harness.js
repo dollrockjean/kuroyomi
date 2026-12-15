@@ -571,6 +571,401 @@ const scenarios = {
     }
     throw new Error('unknown mode ' + mode);
   },
+  // ---- Added 2026-12-15 (test-gap burn): settings 401, live 401 badge, reconcile push 401, relink edges, queue of 2.
+
+  // Settings POST answers 401 until the device is linked again. mode: ok | fail
+  async 'settings-401'() {
+    const mode = process.argv[3] || 'ok';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let adopted = false, registerCalls = 0, settingsPosts = 0, linked = false;
+    ctx.App = { adoptServerSettings() { adopted = true; } };
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registerCalls++;
+        if (mode === 'ok') { linked = true; return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' }); }
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('/api/settings')) {
+        settingsPosts++;
+        if (linked) return jsonRes({ success: true, applied: true });
+        return { ok: false, status: 401, json: async () => ({ applied: false, settings: { theme: 'server-theme', updated_at: 9999 }, updated_at: 9999 }) };
+      }
+      return jsonRes({});
+    };
+    await Sync.syncSettings({ theme: 'mine-theme' });
+    await tick(900);
+    const local = S.getLocalSettings();
+    return { registerCalls, settingsPosts, adopted, localTheme: local && local.theme };
+  },
+
+  // A live save (flushPendingSync, not the queue path) answered 401. mode: fail (register 500) | ok
+  async 'live-401'() {
+    const mode = process.argv[3] || 'fail';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const badge = makeBadge(ctx);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let registerCalls = 0, progressPosts = 0, linked = false;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registerCalls++;
+        if (mode === 'ok') { linked = true; return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' }); }
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('/api/progress')) {
+        progressPosts++;
+        if (linked) return jsonRes({ success: true, applied: true, updated_at: 5000 });
+        return { ok: false, status: 401, json: async () => ({ error: 'not linked' }) };
+      }
+      return jsonRes({});
+    };
+    Sync._syncSeq = 1;
+    Sync.lastPendingProgress = { user_id: 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'c1', paragraph_index: 3, scroll_percent: 30, seq: 1, client_ts: 1000, queued_at: 1 };
+    Sync.flushPendingSync();
+    await tick(80);
+    return { queueLen: S.getOfflineProgressQueue().length, registerCalls, progressPosts, label: badge.label.textContent };
+  },
+
+  // Library-open reconcile: the push of a newer local spot answers 401. mode: ok | fail
+  async 'reconcile-push-401'() {
+    const mode = process.argv[3] || 'ok';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let registerCalls = 0, progressPosts = 0, linked = false;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registerCalls++;
+        if (mode === 'ok') { linked = true; return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' }); }
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('/api/sync/state')) {
+        return jsonRes({ progress: [{ novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 7, scroll_percent: 70, updated_at: 2000 }], novels: [{ id: 'n' }] });
+      }
+      if (u.includes('/api/progress')) {
+        progressPosts++;
+        if (linked) return jsonRes({ success: true, applied: true, updated_at: 3000 });
+        return { ok: false, status: 401, json: async () => ({ error: 'not linked' }) };
+      }
+      return jsonRes({});
+    };
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 3, scrollPercent: 30, savedAt: 9000000 }, 'u1');
+    const result = await Sync.reconcileProgress([{ id: 'n' }]);
+    const local = S.getLocalProgress('n', 'u1');
+    return { result, registerCalls, progressPosts, chapterId: local.chapterId, savedAt: local.savedAt };
+  },
+
+  // relinkDevice edge cases. mode: simultaneous | success-false | bad-json | throws
+  async 'relink-edges'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    Sync.currentSyncKey = 'KEY-AAAA-BBBB';
+    let registerCalls = 0, linked = false;
+    const gate = deferred();
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registerCalls++;
+        if (mode === 'success-false') return jsonRes({ success: false, user_id: 'u1', sync_key: 'KEY-NEW-0000' });
+        if (mode === 'bad-json') return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+        if (mode === 'throws') throw new TypeError('Failed to fetch');
+        await gate.promise;
+        linked = true;
+        return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' });
+      }
+      if (u.includes('/api/progress')) {
+        if (linked) return jsonRes({ success: true, applied: true, updated_at: 5000 });
+        return { ok: false, status: 401, json: async () => ({ error: 'not linked' }) };
+      }
+      return jsonRes({});
+    };
+    if (mode === 'simultaneous') {
+      const rec = (id) => ({ user_id: 'u1', novel_id: id, volume_id: 'v', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, seq: 1, client_ts: 1000, queued_at: 1 });
+      S.setOfflineProgressQueue([rec('q')]);
+      const flush = Sync.flushOfflineQueue();
+      Sync._syncSeq = 1;
+      for (const id of ['l1', 'l2']) { Sync.lastPendingProgress = rec(id); Sync.flushPendingSync(); }
+      await tick(30);
+      const direct = Sync.relinkDevice();
+      gate.resolve();
+      await flush; await direct;
+      await tick(50);
+      return { registerCalls };
+    }
+    const ok = await Sync.relinkDevice();
+    return { ok, registerCalls, storedKey: S.getSyncKey(), currentSyncKey: Sync.currentSyncKey };
+  },
+
+  // Queue of two records (two books), both answer 401 until the device is linked. mode: ok | fail
+  async 'queue2-401'() {
+    const mode = process.argv[3] || 'ok';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let registerCalls = 0, linked = false;
+    const sent = [];
+    ctx.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registerCalls++;
+        if (mode === 'ok') { linked = true; return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' }); }
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('/api/progress')) {
+        if (linked) { sent.push(JSON.parse(opts.body).novel_id); return jsonRes({ success: true, applied: true, updated_at: 5000 }); }
+        return { ok: false, status: 401, json: async () => ({ error: 'not linked' }) };
+      }
+      return jsonRes({});
+    };
+    S.setOfflineProgressQueue([
+      { user_id: 'u1', novel_id: 'a', volume_id: 'v', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1000, queued_at: 1 },
+      { user_id: 'u1', novel_id: 'b', volume_id: 'v', chapter_id: 'c2', paragraph_index: 2, scroll_percent: 2, client_ts: 1001, queued_at: 2 },
+    ]);
+    await Sync.flushOfflineQueue();
+    const q = S.getOfflineProgressQueue();
+    return { sent: sent.sort(), queued: q.map(r => r.novel_id).sort(), tries: q.map(r => r.tries || 0), registerCalls };
+  },
+
+  // First flush rejects (Storage.getUserId throws once); the follow-up pass must still run.
+  async 'flush-followup-throws'() {
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    const sent = [];
+    ctx.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body).novel_id); return jsonRes({ success: true, applied: true, updated_at: 5 }); };
+    S.queueOfflineProgress({ novel_id: 'n', chapter_id: 'c', client_ts: 1 });
+    const realGetUserId = S.getUserId;
+    let thrown = false;
+    S.getUserId = () => { if (!thrown) { thrown = true; throw new Error('storage blocked'); } return realGetUserId.call(S); };
+    const first = Sync.flushOfflineQueue();
+    const second = Sync.flushOfflineQueue(); // arrives while the first is pending: becomes the follow-up
+    let firstRejected = false;
+    try { await first; } catch (e) { firstRejected = true; }
+    let followUpRejected = false;
+    try { await second; } catch (e) { followUpRejected = true; }
+    await tick(5);
+    return { firstRejected, followUpRejected, sent, queued: S.getOfflineProgressQueue().length,
+      flushPromise: Sync._flushPromise === null || Sync._flushPromise === undefined ? null : 'set',
+      flushFollowUp: Sync._flushFollowUp === null || Sync._flushFollowUp === undefined ? null : 'set' };
+  },
+
+  // Reconcile when the queue flush throws: it must still read the state and must not pull over the queued book.
+  async 'reconcile-flush-throws'() {
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    let stateCalls = 0, posts = 0;
+    ctx.fetch = async (url) => {
+      if (String(url).includes('/api/sync/state')) {
+        stateCalls++;
+        return jsonRes({ progress: [{ novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 7, scroll_percent: 70, updated_at: 9000 }], novels: [{ id: 'n' }] });
+      }
+      posts++;
+      return jsonRes({ success: true, applied: true, updated_at: 9500 });
+    };
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 3, scrollPercent: 30, savedAt: 1000 }, 'u1');
+    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'mine', paragraph_index: 3, scroll_percent: 30, client_ts: 1000, queued_at: 1 }]);
+    Sync.flushOfflineQueue = () => { throw new Error('flush blew up'); };
+    const result = await Sync.reconcileProgress([{ id: 'n' }]);
+    return { result, stateCalls, posts, chapterId: S.getLocalProgress('n', 'u1').chapterId, queued: S.getOfflineProgressQueue().length };
+  },
+
+  // ---- Round 2 (offline queue strikes, stalled body, settings pending, reconcile, 401 retry wrapper) ----
+
+  // Offline queue strike rule. mode: 503html | 500json | 429json | 400json | 200nosuccess | old503
+  async 'r2-queue-strike'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const Sync = ctx.SyncService;
+    const S = ctx.Storage;
+    Sync.currentUserId = 'u1';
+    const answers = {
+      '503html': { ok: false, status: 503, json: async () => { throw new SyntaxError('Unexpected token <'); } },
+      '500json': { ok: false, status: 500, json: async () => ({ error: 'boom' }) },
+      '429json': { ok: false, status: 429, json: async () => ({ error: 'slow down' }) },
+      '400json': { ok: false, status: 400, json: async () => ({ error: 'bad' }) },
+      '200nosuccess': { ok: true, status: 200, json: async () => ({ success: false }) },
+      'old503': { ok: false, status: 503, json: async () => { throw new SyntaxError('Unexpected token <'); } },
+    };
+    ctx.fetch = async () => Object.assign({}, answers[mode]);
+    const queuedAt = mode === 'old503' ? Date.now() - 4 * 24 * 3600 * 1000 : Date.now();
+    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'c', paragraph_index: 1, scroll_percent: 5, client_ts: 1000, queued_at: queuedAt }]);
+    const history = [];
+    for (let i = 0; i < 10; i++) {
+      await Sync.flushOfflineQueue();
+      const q = S.getOfflineProgressQueue();
+      history.push(q.length ? (q[0].tries || 0) : 'dropped');
+    }
+    return { history };
+  },
+
+  // A 401 for a save queued under another account (or his own, with the relink failing). mode: foreign | own
+  async 'r2-foreign-401'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const Sync = ctx.SyncService;
+    const S = ctx.Storage;
+    Sync.currentUserId = 'u1';
+    S.setUserId('u1');
+    S.setSyncKey('KEY-A');
+    let registers = 0;
+    ctx.fetch = async (url) => {
+      if (String(url).includes('register-device')) { registers++; return { ok: false, status: 500, json: async () => ({ error: 'down' }) }; }
+      return { ok: false, status: 401, json: async () => ({ error: 'not linked' }) };
+    };
+    S.setOfflineProgressQueue([{ user_id: mode === 'foreign' ? 'someone_else' : 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'c', paragraph_index: 1, scroll_percent: 5, client_ts: 1000, queued_at: Date.now() }]);
+    const history = [];
+    for (let i = 0; i < 10; i++) {
+      await Sync.flushOfflineQueue();
+      const q = S.getOfflineProgressQueue();
+      history.push(q.length ? (q[0].tries || 0) : 'dropped');
+    }
+    return { history, registers };
+  },
+
+  // Headers arrive, the body never does: the 15 s timer must abort the read so the flush settles.
+  async 'r2-stalled-body'() {
+    const timers = [];
+    let nextId = 1;
+    const fakeSetTimeout = (fn, ms) => { const t = { id: nextId++, fn, ms, cleared: false }; timers.push(t); return t.id; };
+    const fakeClearTimeout = (id) => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; };
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']], {
+      setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, AbortController,
+      fetch: async (url, opts) => ({
+        ok: true, status: 200,
+        json: () => new Promise((res, rej) => opts.signal.addEventListener('abort', () => rej(new Error('aborted')))),
+      }),
+    });
+    const Sync = ctx.SyncService;
+    const S = ctx.Storage;
+    Sync.currentUserId = 'u1';
+    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'c', paragraph_index: 1, scroll_percent: 5, client_ts: 1000, queued_at: Date.now() }]);
+    const p = Sync.flushOfflineQueue();
+    await tick(30);
+    const live = timers.filter(t => t.ms === 15000 && !t.cleared);
+    for (const t of live) t.fn();
+    let settled = false;
+    await Promise.race([p.then(() => { settled = true; }, () => { settled = true; }), tick(2000)]);
+    await tick(20);
+    return { liveTimersFired: live.length, settled, queued: S.getOfflineProgressQueue().length, flushPromiseNull: Sync._flushPromise === null };
+  },
+
+  // Settings POST refused. mode: pending-resend | tapped-resend
+  async 'r2-settings'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const Sync = ctx.SyncService;
+    const S = ctx.Storage;
+    Sync.currentUserId = 'u1';
+    const posts = [];
+    const adopted = [];
+    ctx.App = { adoptServerSettings: s => adopted.push(s), showToast() {} };
+    const serverAt = Date.now() / 1000 + 100;
+    ctx.fetch = async (url, opts) => {
+      posts.push(JSON.parse(opts.body));
+      const n = posts.length;
+      if (mode === 'pending-resend') {
+        if (n === 1) return { ok: false, status: 503, json: async () => { throw new SyntaxError('html'); } };
+        return { ok: true, status: 200, json: async () => ({ success: true, applied: true }) };
+      }
+      if (n === 1) return { ok: true, status: 200, json: async () => ({ success: true, applied: false, updated_at: serverAt, settings: { font_size: 10, updated_at: serverAt } }) };
+      return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+    };
+    const out = { hasResend: typeof Sync.resendPendingSettings === 'function' };
+    await Sync.syncSettings({ font_size: 20 });
+    await tick(900);
+    out.pendingAfterFirst = !!Sync._settingsPending;
+    out.localFontSize = (S.getLocalSettings() || {}).font_size;
+    out.postsAfterFirst = posts.length;
+    out.adopted = adopted.length;
+    if (mode === 'pending-resend') {
+      if (out.hasResend) { Sync.resendPendingSettings(); await tick(900); }
+      out.pendingAfterResend = !!Sync._settingsPending;
+      out.posts = posts.length;
+      out.sameStamp = posts.length >= 2 && posts[0].client_updated_at === posts[1].client_updated_at;
+      out.localFontSizeAfter = (S.getLocalSettings() || {}).font_size;
+    }
+    return out;
+  },
+
+  // Reconcile push answered 200 {success:false}: not counted as pushed, local spot untouched.
+  async 'r2-reconcile-refused'() {
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    let posts = 0;
+    ctx.fetch = async (url) => {
+      if (String(url).includes('/api/sync/state')) return jsonRes({ progress: [{ novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 7, scroll_percent: 70, updated_at: 2000 }], novels: [{ id: 'n' }] });
+      posts++;
+      return { ok: true, status: 200, json: async () => ({ success: false, error: 'nope' }) };
+    };
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: 9000000 }, 'u1');
+    const result = await Sync.reconcileProgress([{ id: 'n' }]);
+    const local = S.getLocalProgress('n', 'u1');
+    return { result, posts, chapterId: local.chapterId, savedAt: local.savedAt };
+  },
+
+  // storage.js fetch wrapper (token header + one relink-and-retry for a 401 on a same-origin GET).
+  // mode: get-401-relink | get-401-relink-fails | post-401 | device-session | cross-origin
+  async 'r2-wrapper'() {
+    const mode = process.argv[3];
+    const calls = [];
+    let registered = false;
+    let registers = 0;
+    const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+    const nativeFetch = async (input, init) => {
+      const url = String(typeof input === 'string' ? input : input.url);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      const token = init && init.headers && typeof init.headers.get === 'function' ? init.headers.get('X-Device-Token') : null;
+      calls.push({ url, method, token });
+      if (url.includes('/api/auth/register-device')) {
+        registers++;
+        if (mode === 'get-401-relink') { registered = true; return res(200, { success: true, user_id: 'u1', sync_key: 'KEY-A' }); }
+        if (mode === 'get-401-relink-fails') return res(500, { error: 'down' });
+        registered = true;
+        return res(200, { success: true, user_id: 'u1', sync_key: 'KEY-A' });
+      }
+      if (method === 'GET' && url.includes('/api/novels') && mode === 'get-401-relink') return registered ? res(200, { novels: [] }) : res(401, { error: 'no' });
+      return res(401, { error: 'no' });
+    };
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']], { fetch: nativeFetch, URL, Headers });
+    ctx.Storage.setSyncKey('KEY-A');
+    ctx.Storage.setUserId('u1');
+    ctx.SyncService.currentUserId = 'u1';
+    let r = null, threw = null;
+    try {
+      if (mode === 'post-401') r = await ctx.window.fetch('/api/progress', { method: 'POST', body: '{}' });
+      else if (mode === 'device-session') r = await ctx.window.fetch('/api/auth/device-session');
+      else if (mode === 'cross-origin') r = await ctx.window.fetch('https://other.example/api/novels?user_id=u1');
+      else r = await ctx.window.fetch('/api/novels?user_id=u1');
+    } catch (e) { threw = String(e); }
+    const target = calls.filter(c => !c.url.includes('register-device'));
+    return { status: r && r.status, threw, registers, sent: target.length, tokens: target.map(c => c.token) };
+  },
 };
 
 (async () => {

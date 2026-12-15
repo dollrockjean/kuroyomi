@@ -3,7 +3,17 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...options, signal: controller.signal });
-    clearTimeout(timer);
+    // The timer keeps running until the body is read: a server that sends its headers and then stalls must not hang
+    // the caller's res.json() (and with it every later queue flush and reconcile) forever.
+    const done = () => clearTimeout(timer);
+    let wrapped = false;
+    for (const m of ['json', 'text']) {
+      if (res && typeof res[m] === 'function') {
+        const orig = res[m].bind(res);
+        try { res[m] = () => Promise.resolve().then(orig).finally(done); wrapped = true; } catch (e) { /* read-only: fall through */ }
+      }
+    }
+    if (!wrapped) done();
     return res;
   } catch (err) {
     clearTimeout(timer);
@@ -27,6 +37,7 @@ const SyncService = {
         this.isOnline = true;
         this.updateStatus('synced', 'ONLINE');
         this.flushOfflineQueue();
+        this.resendPendingSettings();
       });
       window.addEventListener('offline', () => {
         this.isOnline = false;
@@ -360,6 +371,7 @@ const SyncService = {
           this.currentSyncKey = data.sync_key;
           Storage.setSyncKey(data.sync_key);
         }
+        setTimeout(() => this.resendPendingSettings(), 0);
         return true;
       } catch (e) {
         console.warn('Relink failed:', e);
@@ -474,6 +486,16 @@ const SyncService = {
     } catch (e) { console.warn('Could not re-stamp a refused progress save:', e); }
   },
 
+  // Count one refusal against a queued save; after 8 it is dropped (with a warning) instead of kept in `keep`.
+  strikeQueued(record, keep, status) {
+    record.tries = (record.tries || 0) + 1;
+    if (record.tries >= 8) {
+      console.warn('Dropping a queued progress save the server keeps refusing:', record.novel_id, 'HTTP', status);
+    } else {
+      keep.push(record);
+    }
+  },
+
   // One flush at a time. A caller that arrives while one runs gets a promise that settles after that flush and one
   // follow-up pass, so it can wait for its own save to go out (reconcile does, before it reads the server state).
   flushOfflineQueue() {
@@ -536,7 +558,11 @@ const SyncService = {
               res = await send();
             }
             if (res.status === 401) {
-              failed.push(record);
+              // A save under another account (queued before this device joined his library) can never be linked
+              // here, and one still refused after a successful relink is a real refusal: both count strikes so they
+              // cannot loop forever. His own save waiting for a relink never does.
+              if (uid !== activeUid || relinked) this.strikeQueued(record, failed, res.status);
+              else failed.push(record);
               continue;
             }
           }
@@ -546,13 +572,13 @@ const SyncService = {
             continue;
           }
           if (!(data && data.success)) {
-            // The server answered but would not take it. Count the strike; a record it never takes must not wait forever.
-            record.tries = (record.tries || 0) + 1;
-            if (record.tries >= 8) {
-              console.warn('Dropping a queued progress save the server keeps refusing:', record.novel_id, 'HTTP', res.status);
-            } else {
-              failed.push(record);
-            }
+            // A real refusal (an answer with a body: 200 without success, or a 4xx other than 408/429) counts a strike,
+            // so a record the server never takes cannot wait forever. A waking or redeploying free server answers 5xx
+            // or an HTML page: that is an outage, so the save is kept with no strike, unless it is over 3 days old.
+            const refusal = data !== null && (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429));
+            const stale = record.queued_at && (Date.now() - record.queued_at) > 3 * 24 * 3600 * 1000;
+            if (refusal || stale) this.strikeQueued(record, failed, res.status);
+            else failed.push(record);
             continue;
           }
           {
@@ -628,7 +654,7 @@ const SyncService = {
     this._settingsTimer = setTimeout(async () => {
       try {
         const { user_id, updated_at, sync_key, ...rest } = settings;
-        const sendSettings = () => fetch('/api/settings', {
+        const sendSettings = () => fetchWithTimeout('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -636,13 +662,24 @@ const SyncService = {
             user_id: this.currentUserId,
             client_updated_at: (settings.changed_at || 0) / 1000
           })
-        });
+        }, 15000);
         let res = await sendSettings();
         if (res.status === 401) {
           // Not linked to this account: link again and send once more. Nothing in a 401 body is adopted.
           if (await this.relinkDevice()) res = await sendSettings();
-          if (res.status === 401) return;
+          if (res.status === 401) {
+            // Kept on this device and sent again after the next relink or reconnect, never silently dropped.
+            this._settingsPending = true;
+            console.warn('Settings kept on this device: it is not linked to the account yet; sending again after relink.');
+            return;
+          }
         }
+        if (!res.ok) {
+          this._settingsPending = true;
+          console.warn('Settings save not accepted (HTTP ' + res.status + '); kept on this device and sent again later.');
+          return;
+        }
+        this._settingsPending = false;
         const data = await res.json().catch(() => null);
         if (data && data.applied === false && data.settings) {
           const serverAt = Number(data.updated_at || data.settings.updated_at || 0);
@@ -657,13 +694,19 @@ const SyncService = {
               settings.changed_at = Math.round(serverAt * 1000) + 10;
               Storage.setLocalSettings(settings);
               const { user_id: _u, updated_at: _a, sync_key: _k, ...again } = settings;
-              const sendAgain = () => fetch('/api/settings', {
+              const sendAgain = () => fetchWithTimeout('/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ ...again, user_id: this.currentUserId, client_updated_at: serverAt + 0.01 })
-              });
-              const again401 = await sendAgain();
-              if (again401 && again401.status === 401 && await this.relinkDevice()) await sendAgain();
+              }, 15000);
+              let againRes = await sendAgain();
+              if (againRes && againRes.status === 401 && await this.relinkDevice()) againRes = await sendAgain();
+              const againData = againRes && againRes.ok ? await againRes.json().catch(() => null) : null;
+              if (!(againData && againData.success && againData.applied !== false)) {
+                // His tap is still the newest change: keep it here and send it again later rather than adopt the old copy.
+                this._settingsPending = true;
+                console.warn('Settings re-send not accepted (HTTP ' + (againRes ? againRes.status : '?') + '); kept on this device.');
+              }
             } finally {
               this._settingsRetry = false;
             }
@@ -672,9 +715,18 @@ const SyncService = {
           }
         }
       } catch (e) {
-        console.warn('Settings cloud sync error:', e);
+        this._settingsPending = true;
+        console.warn('Settings cloud sync error (kept on this device, sent again later):', e);
       }
     }, 600);
+  },
+
+  // A settings change the server did not take yet (no link, outage) goes again once the server is reachable.
+  resendPendingSettings() {
+    if (!this._settingsPending || !this.currentUserId) return;
+    this._settingsPending = false;
+    const s = Storage.getLocalSettings();
+    if (s) this.syncSettings(s, true); // keep its own stamp: the server's newest-wins rule still decides
   },
 
   // Library open: push this device's newer reading spots (made offline or while the server was asleep) and adopt
@@ -699,9 +751,15 @@ const SyncService = {
       // 401: the server does not know this device for the account (it started offline, or was unlinked): link it
       // again with the stored sync key and read once more, instead of silently skipping every reconcile.
       if (res.status === 401 && await this.relinkDevice()) res = await readState();
-      if (!res.ok) return { pushed: 0, pulled: 0 };
+      if (!res.ok) {
+        console.warn('Reconcile could not read the server state: HTTP', res.status);
+        return { pushed: 0, pulled: 0, error: res.status === 401 ? 'unauthorized' : 'unreachable' };
+      }
       state = await res.json();
-    } catch (e) { return { pushed: 0, pulled: 0 }; }
+    } catch (e) {
+      console.warn('Reconcile could not reach the server:', e);
+      return { pushed: 0, pulled: 0, error: 'unreachable' };
+    }
     this.lastState = state;
     const serverProg = new Map((state.progress || []).map(p => [p.novel_id, p]));
     const serverNovels = new Set((state.novels || []).map(n => n.id));
@@ -729,9 +787,14 @@ const SyncService = {
           }, 15000);
           let r = await pushOne();
           if (r.status === 401 && await this.relinkDevice()) r = await pushOne();
+          if (!r.ok) console.warn('Reconcile push refused for', n.id, 'HTTP', r.status);
           if (r.ok) {
-            pushed++;
             const data = await r.json().catch(() => null);
+            if (!(data && data.success)) {
+              console.warn('Reconcile push not accepted for', n.id, 'HTTP', r.status);
+              continue;
+            }
+            pushed++;
             const serverTs = data && data.updated_at ? Math.round(data.updated_at * 1000) : 0;
             // Only touch local state if the reader has not saved something newer while this was in flight
             const nowLocal = Storage.getLocalProgress(n.id, uid);

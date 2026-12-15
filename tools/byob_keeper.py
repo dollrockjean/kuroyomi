@@ -52,6 +52,19 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def took(res):
+    """True when the server really stored what the keeper sent (not refused as older, not an error answer)."""
+    return isinstance(res, dict) and bool(res.get("success")) and res.get("applied") is not False
+
+
+def why_not(res):
+    if not isinstance(res, dict):
+        return "no answer"
+    if res.get("applied") is False:
+        return "the server holds a newer one"
+    return str(res.get("error") or "refused")[:120]
+
+
 class Keeper:
     def __init__(self, data_dir):
         self.dir = data_dir
@@ -239,11 +252,14 @@ class Keeper:
             if nid not in server_books:
                 continue
             if (p.get("updated_at") or 0) > (sp.get(nid, {}).get("updated_at") or 0) + 2:
-                self.req("POST", "/api/progress", {
+                res = self.req("POST", "/api/progress", {
                     "user_id": self.uid, "sync_key": self.cfg["sync_key"], "novel_id": nid, "volume_id": p.get("volume_id"), "chapter_id": p.get("chapter_id"),
                     "paragraph_index": p.get("paragraph_index") or 0, "scroll_percent": p.get("scroll_percent") or 0,
                     "client_id": "keeper", "client_ts": (p.get("updated_at") or 0) * 1000})
-                log(self.dir, f"sent newer reading spot for {nid}")
+                if took(res):
+                    log(self.dir, f"sent newer reading spot for {nid}")
+                else:
+                    log(self.dir, f"server did not take the newer reading spot for {nid}: {why_not(res)}")
         ss = st.get("settings") or {}
         if self.settings and (self.settings.get("updated_at") or 0) > (ss.get("updated_at") or 0) + 2:
             body = {k: v for k, v in self.settings.items() if k not in ("updated_at", "extra_json")}
@@ -252,8 +268,11 @@ class Keeper:
             except ValueError:
                 pass
             body.update({"user_id": self.uid, "sync_key": self.cfg["sync_key"], "client_updated_at": self.settings["updated_at"]})
-            self.req("POST", "/api/settings", body)
-            log(self.dir, "sent newer settings")
+            res = self.req("POST", "/api/settings", body)
+            if took(res):
+                log(self.dir, "sent newer settings")
+            else:
+                log(self.dir, f"server did not take the newer settings: {why_not(res)}")
 
         self.state.update({"boot_id": boot, "server_books": sorted(server_books), "last_ok": time.time(),
                            "server_version": health.get("version")})

@@ -38,8 +38,21 @@ class StateRelinkTests(unittest.TestCase):
     def test_state_401_with_failed_relink_changes_nothing(self):
         res = run("state-401-relink", "fail")
         self.assertEqual(res["stateCalls"], 1)
-        self.assertEqual(res["result"], {"pushed": 0, "pulled": 0})
+        self.assertEqual(res["result"], {"pushed": 0, "pulled": 0, "error": "unauthorized"},
+                         "reconcile must say it was refused, not look like 'already in sync'")
         self.assertEqual(res["chapterId"], "mine")
+
+
+@unittest.skipIf(NODE is None, "node is not installed on this machine")
+class FlushFollowUpRejectTests(unittest.TestCase):
+    def test_follow_up_still_runs_when_the_first_flush_rejects(self):
+        res = run("flush-followup-throws")
+        self.assertTrue(res["firstRejected"])
+        self.assertFalse(res["followUpRejected"])
+        self.assertEqual(res["sent"], ["n"], "the follow-up pass did not send the save")
+        self.assertEqual(res["queued"], 0)
+        self.assertIsNone(res["flushPromise"])
+        self.assertIsNone(res["flushFollowUp"])
 
 
 if __name__ == "__main__":
