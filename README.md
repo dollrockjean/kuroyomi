@@ -110,6 +110,8 @@ cd /Users/rdoll/.gemini/antigravity/scratch/novel-reader
 
 **Uploaded books are untrusted.** Chapter HTML goes through an allowlist sanitizer (`html_sanitizer.py`) when it is stored and again when it is served, and titles are escaped before they reach the page.
 
-**Not yet enforced.** Reading the library list, chapter text, progress and settings still goes by user id alone. Moving those reads behind the device token is the next step.
+**Reading is checked too.** The library list, a book's details, the last reading spot and settings (`GET /api/novels`, `/api/novels/<id>`, `/api/last-read`, `/api/settings`) need the account's device token or sync key as well. A brand-new account, the shared `guest` spot and the device-mirror placeholder ids are not checked. If a read is refused, the app links the device again with its sync key and asks once more; if that still fails it shows the copy saved on the device and never re-uploads it blindly. To switch the read check off without a code change, set `BYOB_OPEN_READS=1`.
+
+**Still open by design.** Chapter text (`/api/chapters/<id>`) is fetched by its random chapter id, which only the account's own library list reveals.
 
 **Limits.** Account creation, uploads, restores and TTS requests are rate limited per client; JSON bodies are capped at 1MB (restore 50MB); the TTS audio cache is capped at about 400MB.

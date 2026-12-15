@@ -585,16 +585,28 @@ window.IDB = IDB;
   window.__deviceTokenFetchInstalled = true;
   const nativeFetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
+    let retryOn401 = false;
     try {
       const url = new URL(typeof input === 'string' ? input : (input && input.url) || '', window.location.href);
       if (url.origin === window.location.origin && url.pathname.startsWith('/api/')) {
         const headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
         if (!headers.has('X-Device-Token')) headers.set('X-Device-Token', Storage.getDeviceToken());
         init = Object.assign({}, init, { headers });
+        const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        retryOn401 = method === 'GET' && !url.pathname.startsWith('/api/auth/');
       }
     } catch (e) {
       // Storage blocked or odd input: send the request exactly as the caller asked
     }
-    return nativeFetch(input, init);
+    const pending = nativeFetch(input, init);
+    if (!retryOn401) return pending;
+    // A read answered 401: the server does not know this device for the account (it started offline, or the free
+    // server lost its device list). Link it again with the stored sync key (SyncService, at most once a minute) and
+    // ask once more, so his library never comes up empty just for a missing link. Writes handle 401 in sync.js.
+    return pending.then(res => {
+      const S = window.SyncService;
+      if (!res || res.status !== 401 || !S || typeof S.relinkDevice !== 'function') return res;
+      return S.relinkDevice().then(ok => (ok ? nativeFetch(input, init) : res), () => res);
+    });
   };
 })();

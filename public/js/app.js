@@ -2159,6 +2159,7 @@ const App = {
       let lastReadData = null;
 
       // 1. Attempt network fetch if online
+      let serverListed = false; // true only when the server really answered with its book list
       if (navigator.onLine && userId && userId !== 'offline_user') {
         try {
           const controller = new AbortController();
@@ -2170,8 +2171,14 @@ const App = {
           ]);
           clearTimeout(timer);
 
+          serverListed = novelsRes.ok;
           if (novelsRes.ok) novelsData = await novelsRes.json();
           if (lastReadRes.ok) lastReadData = await lastReadRes.json();
+          if (novelsRes.status === 401 && !this._notLinkedToast) {
+            // Still refused after the automatic relink: show the offline copy and say why the server copy is missing.
+            this._notLinkedToast = true;
+            this.showToast('This device is not linked to your library right now. Showing the copy saved on this device.');
+          }
         } catch (netErr) {
           console.warn('Network error loading library, checking local offline mirror:', netErr);
         }
@@ -2207,8 +2214,9 @@ const App = {
             this.updateMirrorStatus();
             this.updateOfflineBadges();
 
-            // If online, auto-restore missing novels to cloud
-            if (navigator.onLine && allowAutoRestore && userId && userId !== 'universal_device_mirror') {
+            // If online, auto-restore missing novels to cloud. Only when the server really listed its books: after a
+            // timeout or a 401 nothing is known to be missing, and re-uploading the whole library would be refused.
+            if (serverListed && navigator.onLine && allowAutoRestore && userId && userId !== 'universal_device_mirror') {
               const serverNovelIds = new Set((novelsData && novelsData.novels ? novelsData.novels : []).map(n => n.id));
               const missingNovels = mirror.novels.filter(n => !serverNovelIds.has(n.id));
               if (missingNovels.length > 0) {

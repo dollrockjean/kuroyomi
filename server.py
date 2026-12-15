@@ -774,6 +774,10 @@ def parse_json_body(raw):
 CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
+# Shared, owner-less ids: the no-account guest spot and the device-mirror placeholders have nothing to prove.
+OPEN_USER_IDS = ("guest", "universal_device_mirror", "default_user")
+
+
 class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
     # Without a socket timeout a client that sends fewer body bytes than its Content-Length says (a phone that loses
     # signal mid-save) pins a worker thread forever; enough of those and the server stops answering. This limits each
@@ -868,6 +872,15 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
         """Switch-off for the progress/settings write gate (read per request so Render needs no deploy)."""
         return os.environ.get("BYOB_OPEN_PROGRESS_WRITES", "").strip().lower() in ("1", "true", "yes")
 
+    @staticmethod
+    def reads_open():
+        """Switch-off for the personal-read gate (read per request so Render needs no deploy)."""
+        return os.environ.get("BYOB_OPEN_READS", "").strip().lower() in ("1", "true", "yes")
+
+    @staticmethod
+    def is_personal_read(path):
+        return path in ("/api/novels", "/api/last-read", "/api/settings") or bool(re.match(r"^/api/novels/[^/]+$", path))
+
     def deny(self):
         self.send_json({"error": "This device is not linked to that account. Reload the app to re-link it, then try again."}, status=401)
 
@@ -921,6 +934,13 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 if path in ("/api/backup", "/api/devices", "/api/sync/state") and not self.is_authorized(query.get("user_id", [""])[0], query.get("sync_key", [""])[0] or None):
                     self.deny()
                     return
+                if self.is_personal_read(path) and not self.reads_open():
+                    # One person's library list, book detail, last spot and settings need that account's device
+                    # token or sync key. Chapter text stays reachable by its random chapter id.
+                    uid = query.get("user_id", [""])[0]
+                    if uid and uid not in OPEN_USER_IDS and not self.is_authorized(uid, query.get("sync_key", [""])[0] or None):
+                        self.deny()
+                        return
                 if path == "/api/tts/speak" and self.rate_limited("tts"):
                     return
                 self.handle_api_get(path, query)
