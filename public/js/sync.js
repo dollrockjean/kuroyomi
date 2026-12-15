@@ -474,10 +474,20 @@ const SyncService = {
     } catch (e) { console.warn('Could not re-stamp a refused progress save:', e); }
   },
 
-  // One flush at a time. A caller that arrives while one runs gets that same flush back, so it can wait for it
-  // (reconcile does, before it reads the server state).
+  // One flush at a time. A caller that arrives while one runs gets a promise that settles after that flush and one
+  // follow-up pass, so it can wait for its own save to go out (reconcile does, before it reads the server state).
   flushOfflineQueue() {
-    if (this._flushPromise) return this._flushPromise;
+    if (this._flushPromise) {
+      // A save queued while this flush runs is not in its snapshot. Run one more pass right after it (one shared
+      // follow-up however many callers arrive), so that save goes out now instead of waiting for the next trigger.
+      if (!this._flushFollowUp) {
+        this._flushFollowUp = this._flushPromise.catch(() => {}).then(() => {
+          this._flushFollowUp = null;
+          return this.flushOfflineQueue();
+        });
+      }
+      return this._flushFollowUp;
+    }
     const p = this._flushOfflineQueueNow();
     this._flushPromise = p;
     const clear = () => { if (this._flushPromise === p) this._flushPromise = null; };
@@ -682,9 +692,13 @@ const SyncService = {
     }
     let state = null;
     try {
-      const res = await fetchWithTimeout(`/api/sync/state?user_id=${encodeURIComponent(uid)}`, {
+      const readState = () => fetchWithTimeout(`/api/sync/state?user_id=${encodeURIComponent(uid)}`, {
         headers: { 'X-Device-Token': Storage.getDeviceToken() || '' }, cache: 'no-store'
       }, 10000);
+      let res = await readState();
+      // 401: the server does not know this device for the account (it started offline, or was unlinked): link it
+      // again with the stored sync key and read once more, instead of silently skipping every reconcile.
+      if (res.status === 401 && await this.relinkDevice()) res = await readState();
       if (!res.ok) return { pushed: 0, pulled: 0 };
       state = await res.json();
     } catch (e) { return { pushed: 0, pulled: 0 }; }

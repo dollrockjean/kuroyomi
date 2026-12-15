@@ -456,6 +456,67 @@ const scenarios = {
   //   live-401       a live save answered 401 is queued and a relink is attempted
   //   relink-other   the register answer is for another account: nothing adopted
   //   relink-nokey   no real sync key stored: no register call at all
+  // A save queued while a flush is already running (its trigger got the running flush back) goes out in a
+  // follow-up pass right after it, not at some later trigger. mode: followup | offline (follow-up fails: kept)
+  async 'flush-followup'() {
+    const mode = process.argv[3] || 'followup';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    const gate = deferred();
+    const sent = [];
+    let first = true;
+    ctx.fetch = async (url, opts) => {
+      const b = JSON.parse(opts.body);
+      if (first) { first = false; await gate.promise; }
+      else if (mode === 'offline') throw new TypeError('Failed to fetch');
+      sent.push(b.novel_id);
+      return jsonRes({ success: true, applied: true, updated_at: 5000 });
+    };
+    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'a', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1, queued_at: 1 }]);
+    const running = Sync.flushOfflineQueue();
+    await tick(5);
+    S.queueOfflineProgress({ user_id: 'u1', novel_id: 'b', chapter_id: 'c2', paragraph_index: 2, scroll_percent: 2, client_ts: 2 });
+    const second = Sync.flushOfflineQueue();
+    const third = Sync.flushOfflineQueue();
+    gate.resolve();
+    await running;
+    await second;
+    await third;
+    return { sent, sameFollowUp: second === third, queued: S.getOfflineProgressQueue().map(r => r.novel_id),
+      flushPending: !!Sync._flushPromise, followUpPending: !!Sync._flushFollowUp };
+  },
+
+  // Library open while the server does not know this device (401 on /api/sync/state): relink once, read again.
+  async 'state-401-relink'() {
+    const mode = process.argv[3] || 'ok';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let linked = false, registerCalls = 0, stateCalls = 0;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registerCalls++;
+        if (mode === 'ok') { linked = true; return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' }); }
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('/api/sync/state')) {
+        stateCalls++;
+        if (!linked) return { ok: false, status: 401, json: async () => ({ error: 'not linked' }) };
+        return jsonRes({ progress: [{ novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 4, scroll_percent: 40, updated_at: 5000 }], novels: [{ id: 'n' }] });
+      }
+      return jsonRes({});
+    };
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: 1000 }, 'u1');
+    const result = await Sync.reconcileProgress([{ id: 'n' }]);
+    return { result, registerCalls, stateCalls, chapterId: S.getLocalProgress('n', 'u1').chapterId };
+  },
+
   async 'relink'() {
     const mode = process.argv[3];
     const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
