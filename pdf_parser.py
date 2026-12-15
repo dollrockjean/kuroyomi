@@ -242,12 +242,26 @@ def parse_single_pdf(file_bytes, file_name=""):
     bookmarks = extract_outline_bookmarks(reader)
     # A bookmark per page (common in converted PDFs) is not a chapter list.
     if len(bookmarks) >= 2 and len(bookmarks) < max(3, total_pages * 0.9):
+        offset = 0
+        if bookmarks[0]['page'] > 0:
+            # Pages before the first bookmark (title page, prologue) are real text: keep them.
+            front_text = "\n".join("\n".join(page_lines(page_texts[p]))
+                                   for p in range(0, min(bookmarks[0]['page'], total_pages)))
+            if front_text.strip():
+                front_title = "Opening"
+                for ln in front_text.splitlines():
+                    s_ln = ln.strip()
+                    if s_ln and len(s_ln) <= 90 and looks_like_chapter_title(s_ln):
+                        front_title = s_ln[:100]
+                        break
+                build(front_title, front_text, 1)
+                offset = len(chapters)
         for i, bm in enumerate(bookmarks):
             start_page = bm['page']
             end_page = bookmarks[i + 1]['page'] if (i + 1 < len(bookmarks)) else total_pages
             text = "\n".join("\n".join(page_lines(page_texts[p])) for p in range(start_page, min(end_page, total_pages)))
             ch_title = bm['title'] or f"Chapter {i + 1}"
-            build(ch_title, text, i + 1)
+            build(ch_title, text, i + 1 + offset)
         chapters = repair_chapters(chapters)
 
     if len(chapters) < 2:

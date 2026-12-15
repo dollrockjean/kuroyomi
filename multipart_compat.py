@@ -77,6 +77,19 @@ def _boundary_from(content_type):
     return (m.group(2) or m.group(3)).strip().encode("latin-1")
 
 
+def _decode_rfc5987(value):
+    """filename*=UTF-8''%E2%80%A6.epub -> the decoded name (None if malformed)."""
+    from urllib.parse import unquote
+    parts = value.strip('"').split("'", 2)
+    if len(parts) != 3:
+        return None
+    charset, _, encoded = parts
+    try:
+        return unquote(encoded, encoding=charset or "utf-8", errors="strict")
+    except (LookupError, UnicodeDecodeError):
+        return None
+
+
 def _parse_part_headers(head_bytes):
     name = None
     filename = None
@@ -87,12 +100,17 @@ def _parse_part_headers(head_bytes):
         key, _, val = line.partition(":")
         key = key.strip().lower()
         if key == "content-disposition":
-            n = re.search(r'\bname\s*=\s*"([^"]*)"', val)
-            f = re.search(r'\bfilename\s*=\s*"([^"]*)"', val)
+            n = re.search(r'(?:^|[;\s])name\s*=\s*"([^"]*)"', val, re.I)
+            f = re.search(r'(?:^|[;\s])filename\s*=\s*"([^"]*)"', val, re.I)
+            fx = re.search(r"(?:^|[;\s])filename\*\s*=\s*([^;\s]+)", val, re.I)
             if n:
                 name = n.group(1)
             if f:
                 filename = f.group(1)
+            if fx:
+                decoded = _decode_rfc5987(fx.group(1))
+                if decoded:
+                    filename = decoded
         elif key == "content-type":
             ctype = val.strip()
     return name, filename, ctype
