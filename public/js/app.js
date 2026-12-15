@@ -2282,9 +2282,10 @@ const App = {
         SyncService.reconcileProgress(this.novels).then((r) => {
           if (r && r.pulled > 0 && this.currentView !== 'reader') {
             fetch(`/api/last-read?user_id=${encodeURIComponent(userId)}`).then(x => x.json())
-              .then(d => this.renderResumeHero(d ? d.last_read : null)).catch(() => {});
+              .then(d => this.renderResumeHero(d ? d.last_read : null))
+              .catch(e => console.warn('Could not refresh the resume card after reconcile:', e));
           }
-        }).catch(() => {});
+        }).catch(e => console.warn('Reading-spot reconcile failed:', e));
       }
 
       this.renderResumeHero(lastReadData ? lastReadData.last_read : null);

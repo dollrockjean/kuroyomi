@@ -246,6 +246,45 @@ const scenarios = {
     return { first, second, posts, chapterId: afterFirst.chapterId, savedAt: afterFirst.savedAt, paragraphIndex: afterFirst.paragraphIndex };
   },
 
+  // Library open with a save still in the offline queue: reconcile must send the queue and wait for it BEFORE it
+  // reads the server state, so the state it decides on already holds that save (one time base).
+  // mode: first (queue sent by reconcile) | running (a flush the 'online' event started is still in flight)
+  //       | fails (the queued save cannot be sent: the book is neither pushed nor pulled over)
+  async 'reconcile-queue-first'() {
+    const mode = process.argv[3] || 'first';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    const log = [];
+    let serverRow = { novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 7, scroll_percent: 70, updated_at: 2000 };
+    const postGate = deferred();
+    ctx.fetch = async (url, opts) => {
+      if (String(url).includes('/api/sync/state')) {
+        log.push('state');
+        return jsonRes({ progress: [serverRow], novels: [{ id: 'n' }] });
+      }
+      log.push('post-start');
+      if (mode === 'running') await postGate.promise;
+      if (mode === 'fails') { log.push('post-fail'); throw new TypeError('Failed to fetch'); }
+      const b = JSON.parse(opts.body);
+      serverRow = { novel_id: 'n', volume_id: b.volume_id, chapter_id: b.chapter_id, paragraph_index: b.paragraph_index, scroll_percent: b.scroll_percent, updated_at: 3000 };
+      log.push('post-done');
+      return jsonRes({ success: true, applied: true, updated_at: 3000 });
+    };
+    // Offline save on a phone whose clock runs fast: device-time stamp far ahead of the server's.
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 3, scrollPercent: 30, savedAt: 9000000 }, 'u1');
+    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'mine', paragraph_index: 3, scroll_percent: 30, client_ts: 9000000, queued_at: 1 }]);
+    let running = null;
+    if (mode === 'running') { running = Sync.flushOfflineQueue(); await tick(5); }
+    const rp = Sync.reconcileProgress([{ id: 'n' }]);
+    if (mode === 'running') { await tick(20); log.push('release'); postGate.resolve(); await running; }
+    const result = await rp;
+    const local = S.getLocalProgress('n', 'u1');
+    return { log, result, chapterId: local.chapterId, savedAt: local.savedAt, queued: S.getOfflineProgressQueue().length,
+      posts: log.filter(x => x === 'post-start').length };
+  },
+
   // Sync-badge stub: records the last label updateStatus wrote.
   // (helper scenarios below share it through makeBadge)
 

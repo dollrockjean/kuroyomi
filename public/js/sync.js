@@ -420,7 +420,18 @@ const SyncService = {
     } catch (e) { console.warn('Could not re-stamp a refused progress save:', e); }
   },
 
-  async flushOfflineQueue() {
+  // One flush at a time. A caller that arrives while one runs gets that same flush back, so it can wait for it
+  // (reconcile does, before it reads the server state).
+  flushOfflineQueue() {
+    if (this._flushPromise) return this._flushPromise;
+    const p = this._flushOfflineQueueNow();
+    this._flushPromise = p;
+    const clear = () => { if (this._flushPromise === p) this._flushPromise = null; };
+    p.then(clear, clear);
+    return p;
+  },
+
+  async _flushOfflineQueueNow() {
     const queue = Storage.getOfflineProgressQueue();
     if (!queue || queue.length === 0) return;
 
@@ -582,6 +593,14 @@ const SyncService = {
   async reconcileProgress(novels) {
     const uid = this.currentUserId || Storage.getUserId();
     if (!uid || !navigator.onLine) return { pushed: 0, pulled: 0 };
+    // Saves still waiting in the offline queue go first, and reconcile waits for them before it reads the server
+    // state: the queue sends client_now (the server corrects a fast or slow phone clock), and the state read after
+    // it already holds those saves, so one time base decides every push and pull below.
+    const mineQueued = () => new Set((Storage.getOfflineProgressQueue() || [])
+      .filter(r => r && (!r.user_id || r.user_id === uid)).map(r => r.novel_id));
+    if (mineQueued().size) {
+      try { await this.flushOfflineQueue(); } catch (e) { console.warn('Offline queue flush before reconcile failed:', e); }
+    }
     let state = null;
     try {
       const res = await fetchWithTimeout(`/api/sync/state?user_id=${encodeURIComponent(uid)}`, {
@@ -594,11 +613,9 @@ const SyncService = {
     const serverProg = new Map((state.progress || []).map(p => [p.novel_id, p]));
     const serverNovels = new Set((state.novels || []).map(n => n.id));
     let pushed = 0, pulled = 0;
-    // A save still waiting in the offline queue may carry this device's own clock: let the queue send it (it adds
-    // client_now, so the server corrects a fast or slow clock) instead of pushing it here uncorrected.
-    const queued = new Set((Storage.getOfflineProgressQueue() || [])
-      .filter(r => r && (!r.user_id || r.user_id === uid)).map(r => r.novel_id));
-    if (queued.size) this.flushOfflineQueue();
+    // A save the queue could not send yet (no signal, server error) still carries this device's own clock: leave
+    // that book to the queue instead of pushing it here uncorrected, and do not pull over it.
+    const queued = mineQueued();
     for (const n of (novels || [])) {
       if (!serverNovels.has(n.id)) continue;
       const local = Storage.getLocalProgress(n.id, uid);
