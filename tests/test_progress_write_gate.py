@@ -17,6 +17,7 @@ class ProgressWriteGateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
+        cls._old_db_env = os.environ.get("READER_DB_PATH")
         os.environ["READER_DB_PATH"] = os.path.join(cls.tmp, "gate.db")
         database.DB_PATH = os.environ["READER_DB_PATH"]
         database.init_db()
@@ -39,6 +40,10 @@ class ProgressWriteGateTests(unittest.TestCase):
         cls.httpd.server_close()
         server.RATE_LIMITER = server.RateLimiter()
         os.environ.pop("BYOB_OPEN_PROGRESS_WRITES", None)
+        if cls._old_db_env is None:
+            os.environ.pop("READER_DB_PATH", None)
+        else:
+            os.environ["READER_DB_PATH"] = cls._old_db_env
 
     def setUp(self):
         os.environ.pop("BYOB_OPEN_PROGRESS_WRITES", None)
@@ -159,6 +164,35 @@ class ProgressWriteGateTests(unittest.TestCase):
     def test_settings_without_user_id_stays_a_400(self):
         status, _ = self.call("/api/settings", {"font_size": 18})
         self.assertEqual(status, 400)
+
+    # ---- volume (12-11 audit: phantom volume)
+    def test_wrong_or_missing_volume_id_uses_the_chapters_own_volume(self):
+        def volumes():
+            conn = database.get_db()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT id FROM volumes WHERE novel_id = ? ORDER BY id", (self.novel_id,))
+                return [r[0] for r in cur.fetchall()]
+            finally:
+                conn.close()
+
+        def stored_volume():
+            conn = database.get_db()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT volume_id FROM reading_progress WHERE user_id = ? AND novel_id = ?", (self.owner["user"], self.novel_id))
+                return cur.fetchone()[0]
+            finally:
+                conn.close()
+
+        before = volumes()
+        real = self.chapters[1]["volume_id"]
+        for sent in ("vol_default", "vol_" + uuid.uuid4().hex[:8], None):
+            body = self.progress_body(self.owner["user"], volume_id=sent)
+            status, data = self.call("/api/progress", body, token=self.owner["token"])
+            self.assertEqual(status, 200, data)
+            self.assertEqual(stored_volume(), real, "spot saved under volume %r" % sent)
+        self.assertEqual(volumes(), before, "a phantom volume row was created")
 
 
 if __name__ == "__main__":

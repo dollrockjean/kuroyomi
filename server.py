@@ -1697,10 +1697,14 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 conn.close()
                 return
 
-            if not volume_id:
-                cur.execute("SELECT volume_id FROM chapters WHERE id = ?", (chapter_id,))
-                row = cur.fetchone()
-                volume_id = row[0] if (row and row[0]) else "vol_default"
+            # The chapter's own volume always wins. The app sends "vol_default" when it does not know the volume, and
+            # trusting that made a phantom empty "Volume 1" row (12-11 audit) and a spot pointing at the wrong volume.
+            cur.execute("SELECT volume_id FROM chapters WHERE id = ?", (chapter_id,))
+            row = cur.fetchone()
+            if row and row[0]:
+                volume_id = row[0]
+            elif not volume_id:
+                volume_id = "vol_default"
 
             # Ensure volume row exists to satisfy relational consistency
             cur.execute("SELECT id FROM volumes WHERE id = ?", (volume_id,))
