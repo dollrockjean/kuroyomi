@@ -141,6 +141,7 @@ class PitchAndQuickSheetTests(unittest.TestCase):
         # Save pitch setting via POST /api/settings
         settings_payload = json.dumps({
             "user_id": user_id,
+            "sync_key": "PITCH_API_USER",  # settings writes need the account's key or device token
             "theme": "dark-oled",
             "tts_pitch": -8.0,
             "tts_rate": 1.2

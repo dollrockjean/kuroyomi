@@ -206,7 +206,7 @@ class SecurityTests(unittest.TestCase):
         self.assertIsNone(data["last_read"])
 
     def test_22_errors_do_not_echo_internals(self):
-        status, data, _ = self.call("POST", "/api/progress", {"user_id": self.a["user"], "novel_id": "n", "chapter_id": "c", "paragraph_index": "abc"})
+        status, data, _ = self.call("POST", "/api/progress", {"user_id": self.a["user"], "novel_id": "n", "chapter_id": "c", "paragraph_index": "abc"}, token=self.a["token"])
         self.assertEqual(status, 400)
         self.assertNotIn("invalid literal", json.dumps(data))
 
@@ -219,7 +219,7 @@ class SecurityTests(unittest.TestCase):
 
     # ---- availability
     def test_30_a_rejected_save_does_not_wedge_the_database(self):
-        status, data, _ = self.call("POST", "/api/progress", {"user_id": self.a["user"], "novel_id": "nov_does_not_exist", "chapter_id": "ch_nope"})
+        status, data, _ = self.call("POST", "/api/progress", {"user_id": self.a["user"], "novel_id": "nov_does_not_exist", "chapter_id": "ch_nope"}, token=self.a["token"])
         self.assertEqual(status, 404)
         started = time.time()
         self.register("after-bad-save")  # used to block for 30s and then fail with "database is locked"
@@ -228,8 +228,8 @@ class SecurityTests(unittest.TestCase):
     def test_31_progress_values_are_validated(self):
         novel_id, detail = self.victim_book()
         base = {"user_id": self.a["user"], "novel_id": novel_id, "chapter_id": detail["chapters"][0]["id"], "volume_id": detail["volumes"][0]["id"]}
-        self.assertEqual(self.call("POST", "/api/progress", {**base, "scroll_percent": "NaN"})[0], 400)
-        self.assertEqual(self.call("POST", "/api/progress", {**base, "scroll_percent": 5000, "paragraph_index": -9})[0], 200)
+        self.assertEqual(self.call("POST", "/api/progress", {**base, "scroll_percent": "NaN"}, token=self.a["token"])[0], 400)
+        self.assertEqual(self.call("POST", "/api/progress", {**base, "scroll_percent": 5000, "paragraph_index": -9}, token=self.a["token"])[0], 200)
         _, d, _ = self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}")
         self.assertEqual((d["progress"]["scroll_percent"], d["progress"]["paragraph_index"]), (100.0, 0))
 

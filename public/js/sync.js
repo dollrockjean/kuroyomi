@@ -325,6 +325,53 @@ const SyncService = {
     }
   },
 
+  // The server answered 401: it does not know this device's token for this account (a server reset, or a token
+  // that never registered). Register it again with the stored sync key, at most once a minute, so a reading spot
+  // is never lost to a missing link. Resolves true when linked.
+  relinkDevice() {
+    if (this._relinkPromise) return this._relinkPromise;
+    const now = Date.now();
+    if (this._relinkAt && now - this._relinkAt < 60000) return Promise.resolve(false);
+    const syncKey = Storage.getSyncKey();
+    if (!syncKey || syncKey === 'OFFLINE' || syncKey === 'DEFAULT_READER') return Promise.resolve(false);
+    this._relinkAt = now;
+    const p = (async () => {
+      try {
+        const expectedUid = this.currentUserId || Storage.getUserId();
+        const regRes = await fetchWithTimeout('/api/auth/register-device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sync_key: syncKey,
+            user_id: Storage.getUserId(),
+            device_token: Storage.getDeviceToken(),
+            device_name: Storage.getDeviceName(),
+            remember: Storage.isRemembered ? Storage.isRemembered() : false
+          })
+        }, 15000);
+        if (!regRes.ok) return false;
+        const data = await regRes.json().catch(() => null);
+        if (!data || !data.success) return false;
+        if (!expectedUid || data.user_id !== expectedUid) {
+          console.warn('Relink answered for a different account; ignoring it:', data.user_id);
+          return false;
+        }
+        if (data.sync_key) {
+          this.currentSyncKey = data.sync_key;
+          Storage.setSyncKey(data.sync_key);
+        }
+        return true;
+      } catch (e) {
+        console.warn('Relink failed:', e);
+        return false;
+      }
+    })();
+    this._relinkPromise = p;
+    const clear = () => { if (this._relinkPromise === p) this._relinkPromise = null; };
+    p.then(clear, clear);
+    return p;
+  },
+
   flushPendingSync() {
     if (this.syncTimeout) {
       clearTimeout(this.syncTimeout);
@@ -362,6 +409,13 @@ const SyncService = {
             setTimeout(() => { this._healing = false; }, 60000);
             App.loadLibrary(true, { background: true }).catch(() => {});
           }
+          return;
+        }
+        if (res.status === 401) {
+          // Not linked to this account (yet): keep the save and try to link, then send the queue.
+          Storage.queueOfflineProgress(record);
+          this.updateStatus('offline', 'LOCAL ONLY');
+          this.relinkDevice().then(linked => { if (linked) this.flushOfflineQueue(); }, () => {});
           return;
         }
         if (!res.ok || !data || !data.success) {
@@ -439,12 +493,13 @@ const SyncService = {
     this._flushingQueue = true;
     let syncedCount = 0;
     const failed = [];
+    let relinkTried = false, relinked = false, retried401 = false;
     try {
       const activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
       for (const record of queue) {
         try {
           const uid = record.user_id || activeUid;
-          const res = await fetchWithTimeout('/api/progress', {
+          const send = () => fetchWithTimeout('/api/progress', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -459,6 +514,22 @@ const SyncService = {
               client_now: Date.now()
             })
           }, 15000);
+          let res = await send();
+          if (res.status === 401) {
+            // Not linked to this account: never a strike, never a dropped save. Relink once per flush and retry once.
+            if (!relinkTried) {
+              relinkTried = true;
+              relinked = await this.relinkDevice();
+            }
+            if (relinked && !retried401) {
+              retried401 = true;
+              res = await send();
+            }
+            if (res.status === 401) {
+              failed.push(record);
+              continue;
+            }
+          }
           const data = await res.json().catch(() => null);
           if (data && data.missing) {
             failed.push(record); // the server does not have this book yet: keep, no strike
@@ -547,7 +618,7 @@ const SyncService = {
     this._settingsTimer = setTimeout(async () => {
       try {
         const { user_id, updated_at, sync_key, ...rest } = settings;
-        const res = await fetch('/api/settings', {
+        const sendSettings = () => fetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -556,6 +627,12 @@ const SyncService = {
             client_updated_at: (settings.changed_at || 0) / 1000
           })
         });
+        let res = await sendSettings();
+        if (res.status === 401) {
+          // Not linked to this account: link again and send once more. Nothing in a 401 body is adopted.
+          if (await this.relinkDevice()) res = await sendSettings();
+          if (res.status === 401) return;
+        }
         const data = await res.json().catch(() => null);
         if (data && data.applied === false && data.settings) {
           const serverAt = Number(data.updated_at || data.settings.updated_at || 0);
@@ -570,11 +647,13 @@ const SyncService = {
               settings.changed_at = Math.round(serverAt * 1000) + 10;
               Storage.setLocalSettings(settings);
               const { user_id: _u, updated_at: _a, sync_key: _k, ...again } = settings;
-              await fetch('/api/settings', {
+              const sendAgain = () => fetch('/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ ...again, user_id: this.currentUserId, client_updated_at: serverAt + 0.01 })
               });
+              const again401 = await sendAgain();
+              if (again401 && again401.status === 401 && await this.relinkDevice()) await sendAgain();
             } finally {
               this._settingsRetry = false;
             }
@@ -626,7 +705,7 @@ const SyncService = {
         try {
           // No client_now here: localTs is in server time once a save was accepted or pulled (saves still on device
           // time sit in the offline queue, skipped above); shifting it again would let an older spot beat a newer one.
-          const r = await fetchWithTimeout('/api/progress', {
+          const pushOne = () => fetchWithTimeout('/api/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               user_id: uid, novel_id: n.id, volume_id: local.volumeId || 'vol_default', chapter_id: local.chapterId,
@@ -634,6 +713,8 @@ const SyncService = {
               client_id: Storage.getClientId(), client_ts: localTs, saved_at: localTs / 1000
             })
           }, 15000);
+          let r = await pushOne();
+          if (r.status === 401 && await this.relinkDevice()) r = await pushOne();
           if (r.ok) {
             pushed++;
             const data = await r.json().catch(() => null);

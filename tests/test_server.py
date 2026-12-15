@@ -41,6 +41,17 @@ class NovelReaderIntegrationTests(unittest.TestCase):
             except Exception:
                 pass
 
+    @staticmethod
+    def sync_key_of(user_id):
+        """Progress and settings writes need the account's sync key (or device token)."""
+        conn = database.get_db()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT sync_key FROM users WHERE id = ?", (user_id,))
+            return cur.fetchone()["sync_key"]
+        finally:
+            conn.close()
+
     def test_01_device_registration_and_remember_me(self):
         """Test 'Remember This Device' persistent session restoration on iOS/Web."""
         sync_key = "TEST-KEY-7777"
@@ -121,6 +132,7 @@ class NovelReaderIntegrationTests(unittest.TestCase):
         # Save progress at paragraph 5, 58.2% scroll
         prog_data = json.dumps({
             "user_id": user_id,
+            "sync_key": self.sync_key_of(user_id),
             "novel_id": novel_id,
             "volume_id": vol_id,
             "chapter_id": ch_id,
@@ -152,6 +164,7 @@ class NovelReaderIntegrationTests(unittest.TestCase):
         user_id = "test_user_reader"
         settings_payload = json.dumps({
             "user_id": user_id,
+            "sync_key": self.sync_key_of(user_id),
             "theme": "cyber-terminal",
             "font_family": "dyslexic",
             "font_size": 22,

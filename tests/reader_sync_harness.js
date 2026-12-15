@@ -449,6 +449,67 @@ const scenarios = {
     await tick(5);
     return { callsDuringWait, scheduledAfterResume, pausedDuring, callsAfter: callbackCalls, advancingAfter: !!A._advancing };
   },
+
+  // 401 handling (progress writes need the device token). mode:
+  //   queue-401      a queued save answered 401 ten flushes in a row: kept, tries 0, relink at most once per 60 s
+  //   relink-ok      401 until the device is re-registered, then the retry in the same flush sends the save
+  //   live-401       a live save answered 401 is queued and a relink is attempted
+  //   relink-other   the register answer is for another account: nothing adopted
+  //   relink-nokey   no real sync key stored: no register call at all
+  async 'relink'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    if (mode !== 'relink-nokey') S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    Sync.currentSyncKey = 'KEY-AAAA-BBBB';
+    let registerCalls = 0, progressPosts = 0, linked = false;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registerCalls++;
+        if (mode === 'relink-ok' || mode === 'live-401') { linked = true; return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' }); }
+        if (mode === 'relink-other') return jsonRes({ success: true, user_id: 'u2', sync_key: 'KEY-OTHER-0000' });
+        return { ok: false, status: 500, json: async () => ({ error: 'no' }) };
+      }
+      if (u.includes('/api/progress')) {
+        progressPosts++;
+        if (linked) return jsonRes({ success: true, applied: true, updated_at: 5000 });
+        return { ok: false, status: 401, json: async () => ({ error: 'not linked' }) };
+      }
+      return jsonRes({});
+    };
+    const rec = { user_id: 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'c1', paragraph_index: 3, scroll_percent: 30, seq: 1, client_ts: 1000, queued_at: 1 };
+    if (mode === 'queue-401') {
+      S.setOfflineProgressQueue([rec]);
+      for (let i = 0; i < 10; i++) await Sync.flushOfflineQueue();
+      const q = S.getOfflineProgressQueue();
+      return { queueLen: q.length, tries: q[0] && (q[0].tries || 0), registerCalls, progressPosts };
+    }
+    if (mode === 'relink-ok') {
+      S.setOfflineProgressQueue([rec]);
+      await Sync.flushOfflineQueue();
+      return { queueLen: S.getOfflineProgressQueue().length, registerCalls, progressPosts };
+    }
+    if (mode === 'live-401') {
+      Sync._syncSeq = 1;
+      Sync.lastPendingProgress = { ...rec };
+      Sync.flushPendingSync();
+      await tick(50);
+      return { queueLen: S.getOfflineProgressQueue().length, registerCalls, progressPosts };
+    }
+    if (mode === 'relink-other') {
+      const ok = await Sync.relinkDevice();
+      return { ok, registerCalls, storedKey: S.getSyncKey(), currentSyncKey: Sync.currentSyncKey, userId: S.getUserId() };
+    }
+    if (mode === 'relink-nokey') {
+      const ok = await Sync.relinkDevice();
+      return { ok, registerCalls };
+    }
+    throw new Error('unknown mode ' + mode);
+  },
 };
 
 (async () => {

@@ -117,6 +117,7 @@ class ApiDirectTests(unittest.TestCase):
         # Post reading progress
         prog_body = json.dumps({
             "user_id": user_id,
+            "sync_key": "PROGRESS_USER",  # progress writes need the account's key or device token
             "novel_id": novel_id,
             "volume_id": vol_id,
             "chapter_id": ch["id"],
@@ -168,6 +169,7 @@ class ApiDirectTests(unittest.TestCase):
         user_id = database.get_or_create_user("SETTINGS_API_USER")
         payload = json.dumps({
             "user_id": user_id,
+            "sync_key": "SETTINGS_API_USER",  # settings writes need the account's key or device token
             "theme": "sepia-parchment",
             "font_family": "serif",
             "font_size": 24,

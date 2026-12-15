@@ -863,6 +863,11 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             return True
         return bool(sync_key and isinstance(sync_key, str) and database.sync_key_matches(user_id, sync_key))
 
+    @staticmethod
+    def progress_writes_open():
+        """Switch-off for the progress/settings write gate (read per request so Render needs no deploy)."""
+        return os.environ.get("BYOB_OPEN_PROGRESS_WRITES", "").strip().lower() in ("1", "true", "yes")
+
     def deny(self):
         self.send_json({"error": "This device is not linked to that account. Reload the app to re-link it, then try again."}, status=401)
 
@@ -1507,6 +1512,13 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 return
             if path in ("/api/restore", "/api/tts/log", "/api/devices/unlink", "/api/novels/cover", "/api/novels/clean-text", "/api/novels/rechapter") or path.startswith("/api/novels/delete"):
                 if not self.is_authorized(body.get("user_id"), body.get("sync_key")):
+                    self.deny()
+                    return
+            if path in ("/api/progress", "/api/settings") and not self.progress_writes_open():
+                # Writes to a reading spot or settings need the device token (or sync key) of that account.
+                # A progress save with no user id is the shared "guest" spot: it has no owner to prove.
+                target = body.get("user_id") or ("guest" if path == "/api/progress" else None)
+                if target and target != "guest" and not self.is_authorized(target, body.get("sync_key")):
                     self.deny()
                     return
             self.handle_api_post(path, body)

@@ -240,7 +240,7 @@ class Keeper:
                 continue
             if (p.get("updated_at") or 0) > (sp.get(nid, {}).get("updated_at") or 0) + 2:
                 self.req("POST", "/api/progress", {
-                    "user_id": self.uid, "novel_id": nid, "volume_id": p.get("volume_id"), "chapter_id": p.get("chapter_id"),
+                    "user_id": self.uid, "sync_key": self.cfg["sync_key"], "novel_id": nid, "volume_id": p.get("volume_id"), "chapter_id": p.get("chapter_id"),
                     "paragraph_index": p.get("paragraph_index") or 0, "scroll_percent": p.get("scroll_percent") or 0,
                     "client_id": "keeper", "client_ts": (p.get("updated_at") or 0) * 1000})
                 log(self.dir, f"sent newer reading spot for {nid}")
@@ -251,7 +251,7 @@ class Keeper:
                 body.update(json.loads(self.settings.get("extra_json") or "{}"))
             except ValueError:
                 pass
-            body.update({"user_id": self.uid, "client_updated_at": self.settings["updated_at"]})
+            body.update({"user_id": self.uid, "sync_key": self.cfg["sync_key"], "client_updated_at": self.settings["updated_at"]})
             self.req("POST", "/api/settings", body)
             log(self.dir, "sent newer settings")
 
