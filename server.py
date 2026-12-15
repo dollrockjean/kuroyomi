@@ -1103,6 +1103,14 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"error": "Novel not found"}, status=404)
                 conn.close()
                 return
+            # The book's own owner decides, not the user_id in the query: proving any account (or none) must not
+            # open someone else's book and its chapter ids.
+            owner_uid = nov_row["user_id"]
+            if (not self.reads_open() and owner_uid and owner_uid not in OPEN_USER_IDS
+                    and not self.is_authorized(owner_uid, query.get("sync_key", [""])[0] or None)):
+                conn.close()
+                self.deny()
+                return
 
             cur.execute("SELECT * FROM volumes WHERE novel_id = ? ORDER BY volume_number ASC", (novel_id,))
             volumes = [dict(v) for v in cur.fetchall()]

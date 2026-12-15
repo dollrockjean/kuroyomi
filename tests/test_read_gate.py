@@ -119,6 +119,18 @@ class ReadGateTests(unittest.TestCase):
             status, _ = self.get(path, user_id=self.owner["user"])
             self.assertEqual(status, 200, path)
 
+    def test_book_detail_checks_the_books_real_owner(self):
+        path = "/api/novels/" + self.novel_id
+        # another account's own valid token, with its own user id or none at all
+        self.assertEqual(self.get(path, token=self.other["token"], user_id=self.other["user"])[0], 401)
+        self.assertEqual(self.get(path, token=self.other["token"])[0], 401)
+        self.assertEqual(self.get(path)[0], 401)
+        # a made-up user id that has no account yet
+        self.assertEqual(self.get(path, user_id="usr_" + uuid.uuid4().hex[:12])[0], 401)
+        # the owner's device, even without a user id in the query
+        self.assertEqual(self.get(path, token=self.owner["token"])[0], 200)
+        self.assertEqual(self.get(path, sync_key=self.owner["key"])[0], 200)
+
     def test_chapter_text_by_its_random_id_stays_open(self):
         status, data = self.get("/api/chapters/" + self.chapter_id)
         self.assertEqual(status, 200, data)
