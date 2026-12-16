@@ -91,6 +91,24 @@ class Keeper:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def post_one(self, what, path, body, timeout=60):
+        """POST one item; a 4xx/5xx for it is logged (status + the server's error, cut) and returns None so the pass goes on.
+        An unreachable server (URLError, timeout) still raises and ends the pass."""
+        try:
+            return self.req("POST", path, body, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read().decode("utf-8", "replace")
+                try:
+                    j = json.loads(raw)
+                    raw = str(j.get("error") or j) if isinstance(j, dict) else str(j)
+                except ValueError:
+                    pass
+            except Exception:
+                raw = ""
+            log(self.dir, f"server refused {what}: HTTP {e.code} {raw[:120]}")
+            return None
+
     def q(self, **kw):
         kw.setdefault("user_id", self.uid)
         kw.setdefault("sync_key", self.cfg["sync_key"])
@@ -239,9 +257,15 @@ class Keeper:
                 continue
             b["progress"] = [self.progress[nid]] if nid in self.progress else []
             b["settings"] = {}
-            self.req("POST", "/api/restore", {"user_id": self.uid, "sync_key": self.cfg["sync_key"], "backup_data": b}, timeout=600)
-            restored += 1
-            log(self.dir, f"restored {b['novels'][0].get('title')} to the server")
+            title = b["novels"][0].get("title")
+            res = self.post_one(f"restore of {nid}", "/api/restore", {"user_id": self.uid, "sync_key": self.cfg["sync_key"], "backup_data": b}, timeout=600)
+            if res is None:
+                continue
+            if took(res):
+                restored += 1
+                log(self.dir, f"restored {title} to the server")
+            else:
+                log(self.dir, f"server did not take {title}: {why_not(res)}")
         if restored:
             st = self.req("GET", "/api/sync/state?" + self.q())
             server_books = {n["id"]: n for n in st.get("novels") or []}
@@ -252,10 +276,12 @@ class Keeper:
             if nid not in server_books:
                 continue
             if (p.get("updated_at") or 0) > (sp.get(nid, {}).get("updated_at") or 0) + 2:
-                res = self.req("POST", "/api/progress", {
+                res = self.post_one(f"reading spot for {nid}", "/api/progress", {
                     "user_id": self.uid, "sync_key": self.cfg["sync_key"], "novel_id": nid, "volume_id": p.get("volume_id"), "chapter_id": p.get("chapter_id"),
                     "paragraph_index": p.get("paragraph_index") or 0, "scroll_percent": p.get("scroll_percent") or 0,
                     "client_id": "keeper", "client_ts": (p.get("updated_at") or 0) * 1000})
+                if res is None:
+                    continue
                 if took(res):
                     log(self.dir, f"sent newer reading spot for {nid}")
                 else:
@@ -268,8 +294,10 @@ class Keeper:
             except ValueError:
                 pass
             body.update({"user_id": self.uid, "sync_key": self.cfg["sync_key"], "client_updated_at": self.settings["updated_at"]})
-            res = self.req("POST", "/api/settings", body)
-            if took(res):
+            res = self.post_one("settings", "/api/settings", body)
+            if res is None:
+                pass
+            elif took(res):
                 log(self.dir, "sent newer settings")
             else:
                 log(self.dir, f"server did not take the newer settings: {why_not(res)}")
