@@ -360,7 +360,11 @@ const SyncService = {
             remember: Storage.isRemembered ? Storage.isRemembered() : false
           })
         }, 15000);
-        if (!regRes.ok) return false;
+        if (!regRes.ok) {
+          // A waking or failing server (5xx) is an outage, not a refusal: allow the next try after 10 s, not 60.
+          if (regRes.status >= 500) this._relinkAt = Date.now() - 50000;
+          return false;
+        }
         const data = await regRes.json().catch(() => null);
         if (!data || !data.success) return false;
         if (!expectedUid || data.user_id !== expectedUid) {
@@ -375,6 +379,7 @@ const SyncService = {
         return true;
       } catch (e) {
         console.warn('Relink failed:', e);
+        this._relinkAt = Date.now() - 50000; // network error or timeout: an outage, so the next try may come in 10 s
         return false;
       }
     })();

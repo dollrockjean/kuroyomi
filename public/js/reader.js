@@ -483,17 +483,23 @@ const Reader = {
       let data = null;
 
       // 1. Attempt network fetch if online
+      let netFail = null; // 'unlinked' | 'unreachable' when the server did not give us this book
       if (navigator.onLine && userId !== 'offline_user') {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000); // covers the body too: a stall must not hang the open
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 15000);
           const res = await fetch(`/api/novels/${encodeURIComponent(novelId)}?user_id=${encodeURIComponent(userId)}`, { signal: controller.signal });
-          clearTimeout(timer);
           if (res.ok) {
-            data = await res.json();
+            data = await res.json().catch(() => null);
+            if (!data || !data.novel) netFail = 'unreachable';
+          } else if (res.status !== 404) {
+            netFail = res.status === 401 ? 'unlinked' : 'unreachable';
           }
         } catch (netErr) {
+          netFail = 'unreachable';
           console.warn('Network novel fetch failed, attempting offline cache:', netErr);
+        } finally {
+          clearTimeout(timer);
         }
       }
 
@@ -501,11 +507,17 @@ const Reader = {
       if (!data || !data.novel) {
         if (typeof IDB !== 'undefined') {
           data = await IDB.getNovelData(userId, novelId);
+          // Opened from the copy saved on this device because the server refused or did not answer: say so.
+          if (data && data.novel && netFail && window.App && typeof App.noteOfflineCopy === 'function') {
+            App.noteOfflineCopy(netFail, true);
+          }
         }
       }
 
       if (!data || !data.novel) {
-        throw new Error('Novel not found or not cached offline on this device.');
+        throw new Error(netFail === 'unlinked'
+          ? 'This device is not linked to your library right now, and this book is not saved on this device.'
+          : 'Novel not found or not cached offline on this device.');
       }
 
       this.currentNovel = data.novel;
@@ -949,10 +961,9 @@ const Reader = {
         cache: 'no-store',
         signal: controller.signal
       });
-      clearTimeout(timer);
-      if (!res.ok) return;
+      if (!res.ok) { clearTimeout(timer); return; }
 
-      const data = await res.json();
+      const data = await res.json().finally(() => clearTimeout(timer)); // the timer covers a stalled body too
       if (!data || !data.progress || !data.progress.chapter_id) return;
       // Stale answer for a book/chapter that is no longer open: writing it would corrupt the new book's progress
       if (!this.currentNovel || this.currentNovel.id !== novelId) return;

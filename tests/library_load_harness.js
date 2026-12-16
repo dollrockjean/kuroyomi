@@ -1,6 +1,10 @@
 // Runs the real App.loadLibrary(true) from public/js/app.js (with storage.js and sync.js) in Node's vm and prints one JSON
 // object describing what it fetched and showed. Usage: node library_load_harness.js <mode> [path-to-app.js]
-// Modes: 401, timeout, server-empty, server-has-them.
+// Modes: 401, timeout, server-empty, server-has-them, plus (round 3): bad-json (200 with a body json() rejects on),
+// no-novels-array (200 JSON without a novels array), stall-body (headers arrive, body waits for the abort signal; the
+// 20000 ms timer is a fake the harness fires, with a real 2 s race so old code reports hung:true instead of hanging),
+// empty-mirror-401 / empty-mirror-timeout (nothing saved on the device), offline (navigator.onLine false), and
+// seq:a,b,c (loads in a row, each step one of 401|ok|timeout; toasts are recorded per step in toastsPerStep).
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -8,6 +12,9 @@ const vm = require('vm');
 
 const JS = path.join(__dirname, '..', 'public', 'js');
 const mode = process.argv[2];
+const seq = mode.startsWith('seq:') ? mode.slice(4).split(',') : null;
+let stepMode = seq ? seq[0] : mode.replace('empty-mirror-', '');
+const emptyMirror = mode.startsWith('empty-mirror-');
 const appPath = process.argv[3] || process.env.APP_JS || path.join(JS, 'app.js');
 
 const MIRROR_NOVELS = [{ id: 'a', title: 'Book A' }, { id: 'b', title: 'Book B' }];
@@ -31,26 +38,42 @@ function makeLocalStorage() {
       return jsonRes(200, { success: true, novels_restored: 2 });
     }
     if (p === '/api/novels') {
-      if (mode === '401') return jsonRes(401, { error: 'unauthorized' });
-      if (mode === 'timeout') throw new Error('network timeout');
-      if (mode === 'server-empty') return jsonRes(200, { novels: [] });
-      if (mode === 'server-has-them') return jsonRes(200, { novels: MIRROR_NOVELS });
+      if (stepMode === 'bad-json') return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+      if (stepMode === 'no-novels-array') return jsonRes(200, { error: 'waking up' });
+      if (stepMode === 'stall-body') {
+        return { ok: true, status: 200, json: () => new Promise((_, rej) => { opts.signal.addEventListener('abort', () => rej(new Error('aborted'))); }) };
+      }
+      if (stepMode === 'ok') return jsonRes(200, { novels: MIRROR_NOVELS });
+      if (stepMode === '401') return jsonRes(401, { error: 'unauthorized' });
+      if (stepMode === 'timeout') throw new Error('network timeout');
+      if (stepMode === 'server-empty') return jsonRes(200, { novels: [] });
+      if (stepMode === 'server-has-them') return jsonRes(200, { novels: MIRROR_NOVELS });
     }
     if (p === '/api/last-read') {
-      if (mode === '401') return jsonRes(401, {});
-      if (mode === 'timeout') throw new Error('network timeout');
+      if (stepMode === '401') return jsonRes(401, {});
+      if (stepMode === 'timeout') throw new Error('network timeout');
       return jsonRes(200, { last_read: null });
     }
     return jsonRes(200, {});
   };
 
+  // Timers of 15 s or more are fake and only fire when the harness says so; shorter ones are real.
+  const fakeTimers = [];
+  const fakeSetTimeout = (fn, ms, ...a) => {
+    if (!(ms >= 15000)) return setTimeout(fn, ms, ...a);
+    const t = { fn, ms, cleared: false, fired: false };
+    fakeTimers.push(t);
+    return t;
+  };
+  const fakeClearTimeout = (t) => { if (t && typeof t === 'object' && 'cleared' in t) t.cleared = true; else clearTimeout(t); };
+  const statuses = [];
   const ctx = {
     console: { log() {}, warn() {}, error() {} },
-    setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval, clearInterval, AbortController,
     Promise, JSON, Date, Math, Map, Set, Array, Object, Error, URLSearchParams, encodeURIComponent,
     performance: { now: () => Date.now() },
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
-    navigator: { onLine: true },
+    navigator: { onLine: mode !== 'offline' },
     localStorage: makeLocalStorage(),
     document: { createElement: () => ({}), getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, documentElement: {}, body: {} },
     location: { href: 'http://localhost/', origin: 'http://localhost' },
@@ -70,15 +93,37 @@ function makeLocalStorage() {
   const App = ctx.App;
   ctx.SyncService.currentUserId = 'u1';
   ctx.SyncService.reconcileProgress = async () => ({ pulled: 0 });
-  ctx.IDB.getLibraryMirror = async () => ({ novels: MIRROR_NOVELS.map(n => ({ ...n })), volumes: [], chapters: [], progress: [] });
+  ctx.IDB.getLibraryMirror = async () => (emptyMirror ? null : { novels: MIRROR_NOVELS.map(n => ({ ...n })), volumes: [], chapters: [], progress: [] });
+  const realUpdateStatus = ctx.SyncService.updateStatus.bind(ctx.SyncService);
+  const label = { textContent: '' };
+  ctx.document.getElementById = (id) => (id === 'syncStatusText' ? label : (id === 'syncDot' ? { className: '', style: {}, classList: { add() {} } } : (id === 'syncStatusBadge' ? {} : null)));
+  ctx.SyncService.updateStatus = (st, text) => { statuses.push([st, text]); realUpdateStatus(st, text); };
   ctx.IDB.saveLibraryMirror = async () => {};
   for (const fn of ['renderLibraryGrid', 'renderResumeHero', 'updateMirrorStatus', 'updateOfflineBadges', 'checkSleepTimerResume', 'retryPendingCovers', 'updateDeviceMirror']) App[fn] = () => {};
   App.showToast = m => { toasts.push(String(m)); };
   App.novels = [];
 
-  await App.loadLibrary(true);
+  let hung = false;
+  const toastsPerStep = [];
+  if (seq) {
+    for (const step of seq) {
+      stepMode = step;
+      const before = toasts.length;
+      ctx.SyncService._relinkAt = 0;
+      await App.loadLibrary(true);
+      toastsPerStep.push(toasts.slice(before));
+    }
+  } else if (stepMode === 'stall-body') {
+    const run = App.loadLibrary(true);
+    await new Promise(r => setTimeout(r, 50));
+    for (const t of fakeTimers) if (t.ms === 20000 && !t.cleared && !t.fired) { t.fired = true; t.fn(); }
+    hung = await Promise.race([run.then(() => false), new Promise(r => setTimeout(() => r(true), 2000))]);
+  } else {
+    await App.loadLibrary(true);
+  }
 
   console.log(JSON.stringify({
+    hung, toastsPerStep, statuses, badgeText: label.textContent,
     mode,
     calls,
     restoreSent: calls.some(c => c.method === 'POST' && c.path === '/api/restore'),

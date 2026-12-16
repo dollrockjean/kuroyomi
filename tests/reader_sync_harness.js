@@ -966,6 +966,227 @@ const scenarios = {
     const target = calls.filter(c => !c.url.includes('register-device'));
     return { status: r && r.status, threw, registers, sent: target.length, tokens: target.map(c => c.token) };
   },
+
+  // ---- round 3 ----
+
+  // Reader.openNovel with the server refusing/stalling. mode: 401-in-idb | 401-no-copy | 404-in-idb | stall-in-idb
+  // The 15000 ms timer is fake (fired by this scenario); a real 2 s race reports hung:true instead of hanging.
+  async 'r3-open-novel'() {
+    const mode = process.argv[3];
+    const timers = [];
+    const noted = [];
+    const alerts = [];
+    const opened = [];
+    const fakeSetTimeout = (fn, ms, ...a) => {
+      if (!(ms >= 15000)) return setTimeout(fn, ms, ...a);
+      const t = { fn, ms, cleared: false };
+      timers.push(t);
+      return t;
+    };
+    const fakeClearTimeout = (t) => { if (t && typeof t === 'object' && 'cleared' in t) t.cleared = true; else clearTimeout(t); };
+    const inIdb = mode.endsWith('-in-idb');
+    const ctx = makeContext([['reader.js', 'Reader']], {
+      setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+      alert: m => alerts.push(String(m)),
+      App: { showLoading() {}, hideLoading() {}, showToast() {}, switchView() {}, noteOfflineCopy: (r, c) => noted.push([r, c]) },
+      Storage: { getUserId: () => 'u1', getLocalProgress: () => null, saveLocalProgress() {} },
+      SyncService: { currentUserId: 'u1', syncReadingProgress() {} },
+      TTSEngine: { refreshParagraphs() {} },
+      IDB: { getNovelData: async () => (inIdb ? { novel: { id: 'n1', title: 'N' }, volumes: [], chapters: [{ id: 'c1' }], progress: null } : null) },
+      fetch: (url, opts) => {
+        if (mode.startsWith('401')) return Promise.resolve({ ok: false, status: 401, json: async () => ({ error: 'x' }) });
+        if (mode.startsWith('404')) return Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'Novel not found' }) });
+        return Promise.resolve({ ok: true, status: 200, json: () => new Promise((_, rej) => { opts.signal.addEventListener('abort', () => rej(new Error('aborted'))); }) });
+      },
+    });
+    const R = ctx.Reader;
+    R.loadChapter = async (id) => { opened.push(id); return { id }; };
+    const run = R.openNovel('n1', true);
+    let hung = false;
+    if (mode.startsWith('stall')) {
+      await tick(50);
+      for (const t of timers) if (t.ms === 15000 && !t.cleared) t.fn();
+      hung = await Promise.race([run.then(() => false), tick(2000).then(() => true)]);
+    } else {
+      await run;
+    }
+    return { hung, noted, alerts, opened, currentNovel: R.currentNovel && R.currentNovel.id };
+  },
+
+  // relinkDevice cooldown. mode: 503 | throws | 400 | success-false. Register answers per mode, never links.
+  // Relinks at t0, t0+15 s and t0+61 s (fake Date.now); reports how many register calls had been sent after each.
+  async 'r3-cooldown'() {
+    const mode = process.argv[3];
+    let clock = 1000000000000;
+    class FakeDate extends Date { static now() { return clock; } }
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']], { Date: FakeDate });
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let registers = 0;
+    ctx.fetch = async (url) => {
+      if (!String(url).includes('/api/auth/register-device')) return jsonRes({});
+      registers++;
+      if (mode === 'throws') throw new TypeError('Failed to fetch');
+      if (mode === '503') return { ok: false, status: 503, json: async () => { throw new SyntaxError('html'); } };
+      if (mode === '400') return { ok: false, status: 400, json: async () => ({ error: 'bad key' }) };
+      return jsonRes({ success: false, user_id: 'u1' });
+    };
+    const out = {};
+    out.first = await Sync.relinkDevice();
+    out.afterFirst = registers;
+    clock += 15000;
+    await Sync.relinkDevice();
+    out.after15s = registers;
+    clock += 46000;
+    await Sync.relinkDevice();
+    out.after61s = registers;
+    return out;
+  },
+
+  // IDB.getLibraryMirror legacy path with saveLibraryMirror throwing: the legacy copy must still come back.
+  async 'r3-legacy-mirror'() {
+    const ctx = makeContext([['storage.js', 'Storage']]);
+    const I = ctx.IDB;
+    const legacy = { novels: [{ id: 'a' }], volumes: [], chapters: [], progress: [] };
+    let saveCalls = 0;
+    I.open = async () => ({
+      close() {},
+      transaction: () => ({ objectStore: () => ({ get: () => { const req = {}; setTimeout(() => { req.result = undefined; req.onsuccess(); }, 0); return req; } }) }),
+    });
+    I.getLegacyMirror = async () => legacy;
+    I.saveLibraryMirror = async () => { saveCalls++; throw new Error('QuotaExceededError'); };
+    const got = await I.getLibraryMirror('u1');
+    return { got: got ? got.novels.map(n => n.id) : null, saveCalls };
+  },
+
+  // storage.js fetch wrapper. mode: shared (two GETs together share one relink; a third 30 s later is not relinked)
+  //                              | always-401 (a retry that still answers 401 is returned once, no loop)
+  async 'r3-wrapper'() {
+    const mode = process.argv[3];
+    let clock = 1000000000000;
+    class FakeDate extends Date { static now() { return clock; } }
+    const calls = [];
+    let registered = false;
+    let registers = 0;
+    const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+    const nativeFetch = async (input, init) => {
+      const url = String(typeof input === 'string' ? input : input.url);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      calls.push({ url, method });
+      if (url.includes('/api/auth/register-device')) { registers++; registered = true; return res(200, { success: true, user_id: 'u1', sync_key: 'KEY-A' }); }
+      if (mode === 'always-401') return res(401, { error: 'no' });
+      return registered ? res(200, { novels: [] }) : res(401, { error: 'no' });
+    };
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']], { fetch: nativeFetch, URL, Headers, Date: FakeDate });
+    ctx.Storage.setSyncKey('KEY-A');
+    ctx.Storage.setUserId('u1');
+    ctx.SyncService.currentUserId = 'u1';
+    const getCount = () => calls.filter(c => c.method === 'GET' && c.url.includes('/api/novels')).length;
+    const out = {};
+    if (mode === 'always-401') {
+      const r = await ctx.window.fetch('/api/novels?user_id=u1');
+      out.status = r.status; out.registers = registers; out.gets = getCount();
+      return out;
+    }
+    const [a, b] = await Promise.all([ctx.window.fetch('/api/novels?user_id=u1'), ctx.window.fetch('/api/novels?user_id=u1')]);
+    out.statusA = a.status; out.statusB = b.status; out.registersAfterTwo = registers;
+    registered = false; // the server forgets the device again
+    clock += 30000;
+    const c = await ctx.window.fetch('/api/novels?user_id=u1');
+    out.statusC = c.status; out.registersAfterThird = registers; out.getsTotal = getCount();
+    return out;
+  },
+
+  // Settings and relink. mode: fail-relink | resend-after-relink | none-pending | online-event
+  async 'r3-settings'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let settingsPosts = 0, registers = 0, linked = false;
+    ctx.App = { adoptServerSettings() {}, showToast() {} };
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) {
+        registers++;
+        if (mode === 'fail-relink') return { ok: false, status: 500, json: async () => ({}) };
+        linked = true;
+        return jsonRes({ success: true, user_id: 'u1', sync_key: 'KEY-AAAA-BBBB' });
+      }
+      if (u.includes('/api/settings')) {
+        settingsPosts++;
+        if (mode === 'fail-relink' || !linked && mode !== 'online-event') return { ok: false, status: 401, json: async () => ({ applied: false, settings: { font_size: 10, updated_at: 9999 }, updated_at: 9999 }) };
+        return jsonRes({ success: true, applied: true });
+      }
+      return jsonRes({});
+    };
+    const out = {};
+    if (mode === 'fail-relink') {
+      await Sync.syncSettings({ font_size: 20 });
+      await tick(900);
+      out.pending = !!Sync._settingsPending;
+      out.localFontSize = (S.getLocalSettings() || {}).font_size;
+      out.registers = registers; out.settingsPosts = settingsPosts;
+      return out;
+    }
+    S.setLocalSettings({ font_size: 20, changed_at: 5 });
+    if (mode === 'resend-after-relink' || mode === 'none-pending') {
+      Sync._settingsPending = mode === 'resend-after-relink';
+      out.ok = await Sync.relinkDevice();
+      await tick(900);
+      out.settingsPosts = settingsPosts;
+      out.pendingAfter = !!Sync._settingsPending;
+      return out;
+    }
+    // online-event: capture the handlers sync.js binds, then fire 'online'
+    const handlers = {};
+    ctx.addEventListener = (name, fn) => { handlers[name] = fn; };
+    ctx.navigator.onLine = false;
+    await Sync.init();
+    out.bound = Object.keys(handlers).sort();
+    ctx.navigator.onLine = true;
+    let resendCalls = 0;
+    const realResend = Sync.resendPendingSettings.bind(Sync);
+    Sync.resendPendingSettings = () => { resendCalls++; return realResend(); };
+    Sync._settingsPending = true;
+    handlers.online();
+    await tick(900);
+    out.resendCalls = resendCalls;
+    out.settingsPosts = settingsPosts;
+    return out;
+  },
+
+  // reconcileProgress error field. mode: read-throws | read-401-relink-fails | push-401-relink-fails
+  async 'r3-reconcile-error'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    S.setSyncKey('KEY-AAAA-BBBB');
+    Sync.currentUserId = 'u1';
+    let registers = 0, progressPosts = 0;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/auth/register-device')) { registers++; return { ok: false, status: 500, json: async () => ({}) }; }
+      if (u.includes('/api/sync/state')) {
+        if (mode === 'read-throws') throw new TypeError('Failed to fetch');
+        if (mode === 'read-401-relink-fails') return { ok: false, status: 401, json: async () => ({ error: 'no' }) };
+        return jsonRes({ progress: [{ novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 7, scroll_percent: 70, updated_at: 2000 }], novels: [{ id: 'n' }] });
+      }
+      if (u.includes('/api/progress')) { progressPosts++; return { ok: false, status: 401, json: async () => ({ error: 'no' }) }; }
+      return jsonRes({});
+    };
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: 9000000 }, 'u1');
+    const result = await Sync.reconcileProgress([{ id: 'n' }]);
+    return { result, registers, progressPosts };
+  },
 };
 
 (async () => {

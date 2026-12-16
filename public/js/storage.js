@@ -396,14 +396,20 @@ const IDB = {
           if (req.result && req.result.backup_data) {
             resolve(req.result.backup_data);
           } else {
+            let legacyData = null;
             try {
-              const legacyData = await this.getLegacyMirror(userId);
-              if (legacyData) {
-                await this.saveLibraryMirror(userId, legacyData);
-                resolve(legacyData);
-                return;
+              legacyData = await this.getLegacyMirror(userId);
+            } catch (e) {
+              console.warn('Could not read the old-format offline copy:', e);
+            }
+            if (legacyData) {
+              // Moving it to the new format may fail (storage full); the copy we read is still his library.
+              try { await this.saveLibraryMirror(userId, legacyData); } catch (e) {
+                console.warn('Could not move the old-format offline copy to the new format:', e);
               }
-            } catch (e) {}
+              resolve(legacyData);
+              return;
+            }
             resolve(null);
           }
         };

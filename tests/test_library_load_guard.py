@@ -45,5 +45,51 @@ class LibraryLoadGuardTests(unittest.TestCase):
         self.assertEqual(res["novels"], ["a", "b"])
 
 
+    # ---- round 3: a broken answer, a stalled body, the toast reset, the empty mirror, the badge ----
+    def assert_mirror_shown_with_one_unreachable_toast(self, res):
+        self.assertFalse(res["restoreSent"], "a broken book list must not trigger a full-library re-upload")
+        self.assertEqual(res["novels"], ["a", "b"])
+        self.assertEqual(len(res["toasts"]), 1)
+        self.assertIn("Could not reach your library", res["toasts"][0])
+
+    def test_200_with_a_body_that_is_not_json_counts_as_unreachable(self):
+        self.assert_mirror_shown_with_one_unreachable_toast(run("bad-json"))
+
+    def test_200_json_without_a_novels_array_counts_as_unreachable(self):
+        self.assert_mirror_shown_with_one_unreachable_toast(run("no-novels-array"))
+
+    def test_stalled_body_is_cut_off_by_the_20s_timer_and_the_mirror_shows(self):
+        res = run("stall-body")
+        self.assertFalse(res["hung"], "loadLibrary never settled after the 20 s timer fired")
+        self.assert_mirror_shown_with_one_unreachable_toast(res)
+
+    def test_toast_shows_again_after_a_good_load_but_once_for_two_refusals_in_a_row(self):
+        res = run("seq:401,401")
+        self.assertEqual([len(t) for t in res["toastsPerStep"]], [1, 0])
+        res = run("seq:401,ok,401")
+        self.assertEqual([len(t) for t in res["toastsPerStep"]], [1, 0, 1])
+        self.assertIn("not linked", res["toastsPerStep"][2][0])
+
+    def test_refused_load_with_an_empty_mirror_says_nothing_is_saved_here(self):
+        for mode in ("empty-mirror-401", "empty-mirror-timeout"):
+            res = run(mode)
+            self.assertFalse(res["restoreSent"], mode)
+            self.assertEqual(res["novels"], [], mode)
+            self.assertEqual(len(res["toasts"]), 1, mode)
+            self.assertIn("Nothing is saved on this device", res["toasts"][0], mode)
+
+    def test_sync_badge_says_not_linked_for_401_and_saved_copy_for_an_outage(self):
+        self.assertEqual(run("401")["badgeText"], "NOT LINKED")
+        self.assertEqual(run("timeout")["badgeText"], "SAVED COPY")
+        self.assertEqual(run("bad-json")["badgeText"], "SAVED COPY")
+
+    def test_phone_offline_gets_no_toast_and_no_badge_change(self):
+        res = run("offline")
+        self.assertEqual(res["toasts"], [])
+        self.assertEqual(res["statuses"], [])
+        self.assertEqual(res["novels"], ["a", "b"])
+        self.assertFalse(res["restoreSent"])
+
+
 if __name__ == "__main__":
     unittest.main()

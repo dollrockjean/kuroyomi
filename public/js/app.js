@@ -2138,6 +2138,24 @@ const App = {
     }
   },
 
+  // The library (or a book) is showing the copy saved on this device because the server did not answer with it.
+  // Say why once per reason until a load from the server works again, and mark the sync badge, so a stale copy
+  // never looks like the live one. reason: 'unlinked' | 'unreachable' (null or offline: the OFFLINE badge says it).
+  noteOfflineCopy(reason, hasCopy) {
+    if (!reason || !navigator.onLine) return;
+    if (window.SyncService && SyncService.updateStatus) {
+      SyncService.updateStatus('offline', reason === 'unlinked' ? 'NOT LINKED' : 'SAVED COPY');
+    }
+    const key = reason + (hasCopy ? ':copy' : ':empty');
+    if (this._offlineCopyNoted === key) return;
+    this._offlineCopyNoted = key;
+    const why = reason === 'unlinked'
+      ? 'This device is not linked to your library right now.'
+      : 'Could not reach your library (the free server may be waking up).';
+    this.showToast(hasCopy ? `${why} Showing the copy saved on this device.`
+      : `${why} Nothing is saved on this device yet. Try again in a minute.`);
+  },
+
   async loadLibrary(allowAutoRestore = true) {
     try {
       const userId = SyncService.currentUserId || Storage.getUserId() || 'universal_device_mirror';
@@ -2159,30 +2177,40 @@ const App = {
       let lastReadData = null;
 
       // 1. Attempt network fetch if online
-      let serverListed = false; // true only when the server really answered with its book list
+      // serverListed: true only when the server really answered with a readable book list. failReason says why not
+      // ('unlinked' = refused after the automatic relink, 'unreachable' = timeout, network, 5xx or a broken page).
+      let serverListed = false;
+      let failReason = null;
       if (navigator.onLine && userId && userId !== 'offline_user') {
+        const controller = new AbortController();
+        // The timer covers the body too: a server that sends headers and then stalls must not leave the
+        // "Loading your library..." skeleton up forever.
+        const timer = setTimeout(() => controller.abort(), 20000);
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 20000);
-
           const [novelsRes, lastReadRes] = await Promise.all([
             fetch(`/api/novels?user_id=${encodeURIComponent(userId)}`, { signal: controller.signal }),
             fetch(`/api/last-read?user_id=${encodeURIComponent(userId)}`, { signal: controller.signal })
           ]);
-          clearTimeout(timer);
-
-          serverListed = novelsRes.ok;
-          if (novelsRes.ok) novelsData = await novelsRes.json();
-          if (lastReadRes.ok) lastReadData = await lastReadRes.json();
-          if (novelsRes.status === 401 && !this._notLinkedToast) {
-            // Still refused after the automatic relink: show the offline copy and say why the server copy is missing.
-            this._notLinkedToast = true;
-            this.showToast('This device is not linked to your library right now. Showing the copy saved on this device.');
+          if (novelsRes.ok) {
+            const parsed = await novelsRes.json().catch(() => null);
+            if (parsed && Array.isArray(parsed.novels)) {
+              novelsData = parsed;
+              serverListed = true;
+            } else {
+              failReason = 'unreachable'; // an HTML wake-up page or a cut-off body is not a book list
+            }
+          } else {
+            failReason = novelsRes.status === 401 ? 'unlinked' : 'unreachable';
           }
+          if (lastReadRes.ok) lastReadData = await lastReadRes.json().catch(() => null);
         } catch (netErr) {
+          failReason = 'unreachable';
           console.warn('Network error loading library, checking local offline mirror:', netErr);
+        } finally {
+          clearTimeout(timer);
         }
       }
+      if (serverListed) this._offlineCopyNoted = null; // the next failure is worth saying again
 
       // 2. Offline / Local Mirror Fallback from IndexedDB
       if (!novelsData || !novelsData.novels || novelsData.novels.length === 0) {
@@ -2191,6 +2219,7 @@ const App = {
           if (mirror && mirror.novels && mirror.novels.length > 0) {
             this.novels = mirror.novels;
             this.renderLibraryGrid();
+            if (!serverListed) this.noteOfflineCopy(failReason, true);
 
             let lastRead = null;
             if (mirror.progress && mirror.progress.length > 0) {
@@ -2246,6 +2275,7 @@ const App = {
         }
       }
 
+      if (!serverListed && (!this.novels || this.novels.length === 0)) this.noteOfflineCopy(failReason, false);
       if (novelsData && novelsData.novels && novelsData.novels.length > 0) {
         this.novels = novelsData.novels;
       } else if (!this.novels || this.novels.length === 0) {

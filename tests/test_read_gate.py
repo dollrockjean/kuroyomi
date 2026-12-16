@@ -141,5 +141,42 @@ class ReadGateTests(unittest.TestCase):
             self.assertEqual(status, 401, path)
 
 
+    # ---- coverage gaps (round 3) ----
+    def test_idless_tokenless_reads_answer_200_with_no_personal_data(self):
+        status, data = self.get("/api/novels")
+        self.assertEqual((status, data.get("novels")), (200, []))
+        status, data = self.get("/api/last-read")
+        self.assertEqual(status, 200)
+        self.assertIsNone(data.get("last_read"))
+        status, data = self.get("/api/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(data.get("settings"), {})
+
+    def test_book_owned_by_guest_opens_with_no_token(self):
+        database.ensure_user_exists("guest")
+        guest_book = sample_books.seed_demo_novel("guest")
+        status, data = self.get("/api/novels/" + guest_book)
+        self.assertEqual(status, 200, data)
+
+    def test_missing_book_id_is_404_not_401(self):
+        self.assertEqual(self.get("/api/novels/does-not-exist-" + uuid.uuid4().hex)[0], 404)
+        self.assertEqual(self.get("/api/novels/nope", token=self.other["token"], user_id=self.other["user"])[0], 404)
+
+    def test_open_switch_accepts_true_and_yes_but_not_zero_or_empty(self):
+        path = "/api/novels/" + self.novel_id
+        for value, expect in (("true", 200), ("yes", 200), ("TRUE", 200), ("0", 401), ("", 401), ("no", 401)):
+            os.environ["BYOB_OPEN_READS"] = value
+            self.assertEqual(self.get(path)[0], expect, ("detail", value))
+            self.assertEqual(self.get("/api/novels", user_id=self.owner["user"])[0], expect, ("list", value))
+
+    def test_open_switch_means_detail_route_needs_no_token(self):
+        os.environ["BYOB_OPEN_READS"] = "1"
+        path = "/api/novels/" + self.novel_id
+        for kwargs in ({}, {"user_id": self.other["user"]}, {"user_id": "usr_" + uuid.uuid4().hex[:12]}):
+            status, data = self.get(path, **kwargs)
+            self.assertEqual(status, 200, (kwargs, data))
+            self.assertIn("novel", data)
+
+
 if __name__ == "__main__":
     unittest.main()
