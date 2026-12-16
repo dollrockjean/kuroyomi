@@ -401,7 +401,8 @@ const scenarios = {
     ctx.fetch = async () => {
       if (mode === 'network') throw new TypeError('Failed to fetch');
       if (mode === 'missing') return { ok: false, status: 404, json: async () => ({ missing: true }) };
-      return { ok: false, status: 500, json: async () => ({ error: 'nope' }) };
+      // 'error': a real refusal (4xx with a body). A 5xx is an outage and never strikes, however old the save.
+      return { ok: false, status: 400, json: async () => ({ error: 'nope' }) };
     };
     const S = ctx.Storage;
     const Sync = ctx.SyncService;
@@ -414,7 +415,7 @@ const scenarios = {
       left.push(q.length);
       tries.push(q.length ? (q[0].tries || 0) : null);
     }
-    return { left, tries, warned: warns.some(w => w.includes('n') && w.includes('500')) };
+    return { left, tries, warned: warns.some(w => w.includes('n') && w.includes('400')) };
   },
 
   // The pause timeout must not resume the loop while the chapter-end handler is still waiting.

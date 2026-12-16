@@ -654,6 +654,19 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (kept["id"], user_id, nid, kept["volume_id"], kept["chapter_id"], kept["paragraph_index"], kept["scroll_percent"], kept["updated_at"], kept.get("client_id"), kept.get("client_ts")))
 
+    # Settings keep the time they were really saved, and never replace newer ones the server already has (same rule
+    # as reading positions above). Stamping a restored snapshot "now" (a phone's auto-restore after a free-tier
+    # reset) rolled settings back and made every device's newer change lose to it.
+    settings_at = now
+    if settings:
+        try:
+            settings_at = min(float(settings.get("updated_at") or 0) or now, now)
+        except (TypeError, ValueError):
+            settings_at = now
+        cur.execute("SELECT updated_at FROM user_settings WHERE user_id = ?", (user_id,))
+        have = cur.fetchone()
+        if have and (have["updated_at"] or 0) >= settings_at:
+            settings = None
     if settings:
         cur.execute("""
             INSERT OR REPLACE INTO user_settings (user_id, theme, font_family, font_size, line_height, content_width, auto_scroll_speed, tts_voice, tts_rate, tts_pitch, library_view_mode, library_sort_by, extra_json, updated_at)
@@ -672,7 +685,7 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
             settings.get("library_view_mode", "tile"),
             settings.get("library_sort_by", "last_read"),
             settings.get("extra_json") if isinstance(settings.get("extra_json"), str) else "{}",
-            now
+            settings_at
         ))
 
     conn.commit()

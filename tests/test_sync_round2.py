@@ -34,7 +34,9 @@ class QueueStrikeTests(unittest.TestCase):
         self.assertEqual(self.tries("200nosuccess")[7], "dropped")
 
     def test_old_record_with_503_counts_strikes(self):
-        self.assertEqual(self.tries("old503"), [1, 2, 3, 4, 5, 6, 7] + ["dropped"] * 3)
+        # Final half hour (cold review): an outage never strikes, however old the save. Before, a spot saved during
+        # 3+ days offline was dropped after 8 flushes against a server that was only waking up.
+        self.assertEqual(self.tries("old503"), [0] * 10)
 
 
 @unittest.skipIf(NODE is None, "node is not installed on this machine")

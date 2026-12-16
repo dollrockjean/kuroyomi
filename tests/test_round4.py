@@ -197,6 +197,54 @@ class UnclaimedTakeoverTests(_LiveServer):
         self.assertEqual(res["user_id"], uid)
 
 
+class RestoredSettingsTests(_LiveServer):
+    """Last 30 minutes: a restore wrote its settings snapshot stamped "now" and over newer settings the server had,
+    so a phone's auto-restore after a reset rolled settings back on every device."""
+
+    def settings_row(self, uid):
+        conn = database.get_db()
+        try:
+            return dict(conn.execute("SELECT font_size, updated_at FROM user_settings WHERE user_id = ?", (uid,)).fetchone())
+        finally:
+            conn.close()
+
+    def account_with_settings(self, font_size, updated_at):
+        uid, _ = self.fresh()
+        database.ensure_user_exists(uid)
+        conn = database.get_db()
+        conn.execute("UPDATE user_settings SET font_size = ?, updated_at = ? WHERE user_id = ?", (font_size, updated_at, uid))
+        conn.commit()
+        conn.close()
+        return uid
+
+    @staticmethod
+    def backup(font_size, updated_at):
+        return {"novels": [], "volumes": [], "chapters": [], "progress": [],
+                "settings": {"font_size": font_size, "updated_at": updated_at}}
+
+    def test_an_older_snapshot_does_not_replace_newer_settings(self):
+        uid = self.account_with_settings(25, 2_000_000_000 - 100)
+        database.import_backup_data(self.backup(12, 1_000_000_000), uid)
+        self.assertEqual(self.settings_row(uid)["font_size"], 25, "an older restored snapshot replaced newer settings")
+
+    def test_a_restored_snapshot_keeps_its_own_time(self):
+        uid = self.account_with_settings(19, 0)  # a fresh account: settings never set
+        database.import_backup_data(self.backup(12, 1_000_000_000), uid)
+        row = self.settings_row(uid)
+        self.assertEqual(row["font_size"], 12)
+        self.assertEqual(row["updated_at"], 1_000_000_000, "the restored snapshot was stamped as if saved just now")
+
+    def test_a_newer_snapshot_still_wins_and_a_future_stamp_is_capped(self):
+        uid = self.account_with_settings(19, 1_000_000_000)
+        database.import_backup_data(self.backup(14, 1_500_000_000), uid)
+        self.assertEqual(self.settings_row(uid)["font_size"], 14)
+        uid = self.account_with_settings(19, 0)
+        database.import_backup_data(self.backup(16, 9_999_999_999), uid)
+        row = self.settings_row(uid)
+        self.assertEqual(row["font_size"], 16)
+        self.assertLess(row["updated_at"], 9_999_999_999)
+
+
 def http_error(code, body=b'{"error": "nope"}'):
     return urllib.error.HTTPError("http://x.invalid", code, "err", {}, io.BytesIO(body))
 

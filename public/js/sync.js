@@ -595,10 +595,10 @@ const SyncService = {
           if (!(data && data.success)) {
             // A real refusal (an answer with a body: 200 without success, or a 4xx other than 408/429) counts a strike,
             // so a record the server never takes cannot wait forever. A waking or redeploying free server answers 5xx
-            // or an HTML page: that is an outage, so the save is kept with no strike, unless it is over 3 days old.
+            // or an HTML page: that is an outage, so the save is kept with no strike, however old it is. (An age rule
+            // here used to drop a spot saved during 3+ days offline if the phone reconnected while the server woke up.)
             const refusal = data !== null && (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429));
-            const stale = record.queued_at && (Date.now() - record.queued_at) > 3 * 24 * 3600 * 1000;
-            if (refusal || stale) this.strikeQueued(record, failed, res.status);
+            if (refusal) this.strikeQueued(record, failed, res.status);
             else failed.push(record);
             continue;
           }
