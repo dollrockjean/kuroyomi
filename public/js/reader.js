@@ -492,8 +492,10 @@ const Reader = {
           if (res.ok) {
             data = await res.json().catch(() => null);
             if (!data || !data.novel) netFail = 'unreachable';
-          } else if (res.status !== 404) {
-            netFail = res.status === 401 ? 'unlinked' : 'unreachable';
+            else if (window.App && typeof App.clearOfflineCopy === 'function') App.clearOfflineCopy();
+          } else {
+            // 404: the server does not have this book (a restart lost it, or it was deleted on another device)
+            netFail = res.status === 401 ? 'unlinked' : (res.status === 404 ? 'missing' : 'unreachable');
           }
         } catch (netErr) {
           netFail = 'unreachable';

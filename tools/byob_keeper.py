@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "BYoB Backups", "keeper")
+REFUSED_BACKOFF = 3600  # seconds before a book the server refused is sent again
 
 
 def log(data_dir, msg):
@@ -91,11 +92,15 @@ class Keeper:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def post_one(self, what, path, body, timeout=60):
+    def get_one(self, what, path, timeout=60):
+        """GET one item; like post_one, a 4xx/5xx for it is logged and returns None so one bad book does not end the pass."""
+        return self.post_one(what, path, None, timeout=timeout, method="GET")
+
+    def post_one(self, what, path, body, timeout=60, method="POST"):
         """POST one item; a 4xx/5xx for it is logged (status + the server's error, cut) and returns None so the pass goes on.
         An unreachable server (URLError, timeout) still raises and ends the pass."""
         try:
-            return self.req("POST", path, body, timeout=timeout)
+            return self.req(method, path, body, timeout=timeout)
         except urllib.error.HTTPError as e:
             try:
                 raw = e.read().decode("utf-8", "replace")
@@ -116,7 +121,7 @@ class Keeper:
 
     def link(self):
         res = self.req("POST", "/api/auth/register-device", {
-            "sync_key": self.cfg["sync_key"], "device_token": self.cfg.get("device_token", ""),
+            "sync_key": self.cfg["sync_key"], "user_id": self.uid, "device_token": self.cfg.get("device_token", ""),
             "device_name": self.cfg.get("device_name", "BYoB Keeper (PC)"), "remember": True})
         if res.get("user_id") and res["user_id"] != self.uid:
             log(self.dir, f"note: sync key belongs to {res['user_id']}, not {self.uid}; following the server")
@@ -206,7 +211,16 @@ class Keeper:
     def run_once(self):
         health = self.req("GET", "/health", timeout=120)
         boot = health.get("boot_id")
-        st = self.req("GET", "/api/sync/state?" + self.q())
+        try:
+            st = self.req("GET", "/api/sync/state?" + self.q())
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                raise
+            # Refused: the account was reset or re-keyed. Link again with the sync key and retry once.
+            log(self.dir, "server refused the keeper; linking again")
+            self.link()
+            self.state["linked"] = True
+            st = self.req("GET", "/api/sync/state?" + self.q())
         if not st.get("exists"):
             self.link()
             st = self.req("GET", "/api/sync/state?" + self.q())
@@ -224,8 +238,8 @@ class Keeper:
             lb = local.get(nid)
             if (not lb or lb["chapters"] != n.get("chapter_count") or (n.get("updated_at") or 0) > lb["updated_at"] + 1
                     or bool(n.get("has_cover")) != lb["has_cover"]):
-                b = self.req("GET", "/api/backup?" + self.q(novel_id=nid), timeout=300)
-                if b.get("novels"):
+                b = self.get_one(f"copy of {n.get('title') or nid}", "/api/backup?" + self.q(novel_id=nid), timeout=300)
+                if b and b.get("novels"):
                     if os.path.exists(self.book_path(nid)):
                         shutil.copy2(self.book_path(nid), self.book_path(nid) + ".prev")
                     b.pop("progress", None)
@@ -247,10 +261,18 @@ class Keeper:
         if (ss.get("updated_at") or 0) > (self.settings.get("updated_at") or 0):
             self.settings = ss
 
-        # 4. server lost books (restart): send them back with their newest reading spot
+        # 4. server lost books (restart): send them back with their newest reading spot. A book the server refuses is
+        # not sent again for an hour (a 413 or a bad key would otherwise re-upload the whole book every pass).
         restored = 0
+        refused = 0
+        backoff = self.state.setdefault("refused_until", {})
+        now = time.time()
         for nid in self.local_books():
             if nid in server_books:
+                backoff.pop(nid, None)
+                continue
+            if backoff.get(nid, 0) > now:
+                refused += 1
                 continue
             b = read_json(self.book_path(nid))
             if not b:
@@ -259,13 +281,15 @@ class Keeper:
             b["settings"] = {}
             title = b["novels"][0].get("title")
             res = self.post_one(f"restore of {nid}", "/api/restore", {"user_id": self.uid, "sync_key": self.cfg["sync_key"], "backup_data": b}, timeout=600)
-            if res is None:
-                continue
-            if took(res):
+            if res is not None and took(res):
                 restored += 1
+                backoff.pop(nid, None)
                 log(self.dir, f"restored {title} to the server")
-            else:
+                continue
+            if res is not None:
                 log(self.dir, f"server did not take {title}: {why_not(res)}")
+            refused += 1
+            backoff[nid] = now + REFUSED_BACKOFF
         if restored:
             st = self.req("GET", "/api/sync/state?" + self.q())
             server_books = {n["id"]: n for n in st.get("novels") or []}
@@ -305,7 +329,8 @@ class Keeper:
         self.state.update({"boot_id": boot, "server_books": sorted(server_books), "last_ok": time.time(),
                            "server_version": health.get("version")})
         self.save_meta()
-        return {"books_on_server": len(server_books), "books_kept": len(self.local_books()), "restored": restored}
+        return {"books_on_server": len(server_books), "books_kept": len(self.local_books()), "restored": restored,
+                "refused": refused}
 
 
 def main():
@@ -319,15 +344,19 @@ def main():
     if a.seed:
         k.seed(a.seed)
     while True:
+        failed = False
         try:
             r = k.run_once()
-            log(a.data, f"ok {r}")
+            # A pass where the server refused a book it lost is not "ok": say so, and make --once exit non-zero.
+            failed = bool(r.get("refused"))
+            log(a.data, f"{'warn' if failed else 'ok'} {r}")
         except (urllib.error.URLError, OSError, ValueError) as e:
+            failed = True
             log(a.data, f"error {type(e).__name__}: {e}")
         if not a.every:
-            break
+            return 1 if failed else 0
         time.sleep(a.every)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

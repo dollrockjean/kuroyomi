@@ -859,8 +859,8 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
         """True if the caller may act on `user_id`: it has no account yet, or the caller proves it owns it."""
         if not user_id or not isinstance(user_id, str):
             return False
-        if not database.user_exists(user_id):
-            return True
+        if not database.user_exists(user_id) or database.is_unclaimed(user_id):
+            return True  # no account yet, or one made on the fly that no sync key has claimed: nothing to protect
         headers = getattr(self, "headers", None)
         token = (headers.get("X-Device-Token") if headers else "") or ""
         if token and database.device_belongs_to_user(token.strip(), user_id):

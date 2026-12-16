@@ -1,0 +1,228 @@
+"""Round 4 (12-15 night): a server restart wipes the database. The first read or save from a phone that still has the
+app open used to create the account on the fly with a random sync key nobody holds, and with the read and write gates
+that locked the owner's phones and the PC keeper out (401 on every call, no books restored). Such accounts are now
+"unclaimed": open like a missing account until the first caller with the real sync key claims them.
+Also the keeper: a 401 on the state read relinks and retries, one bad book copy no longer ends the pass, and a
+restore the server refuses is counted, logged as a warning and not re-sent for an hour."""
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+import database
+import server
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+import byob_keeper  # noqa: E402
+
+
+class ServerResetLockoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls._old_db_env = os.environ.get("READER_DB_PATH")
+        os.environ["READER_DB_PATH"] = os.path.join(cls.tmp, "round4.db")
+        database.init_db()
+        server.RATE_LIMITER = server.RateLimiter()
+        cls.httpd = server.ThreadedHTTPServer(("127.0.0.1", 0), server.NovelReaderHandler)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        server.RATE_LIMITER = server.RateLimiter()
+        if cls._old_db_env is None:
+            os.environ.pop("READER_DB_PATH", None)
+        else:
+            os.environ["READER_DB_PATH"] = cls._old_db_env
+
+    def setUp(self):
+        os.environ.pop("BYOB_OPEN_READS", None)
+        os.environ.pop("BYOB_OPEN_PROGRESS_WRITES", None)
+        server.RATE_LIMITER = server.RateLimiter()
+
+    def call(self, path, body=None, token=None, **params):
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        hdrs = {"Content-Type": "application/json"}
+        if token:
+            hdrs["X-Device-Token"] = token
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method="POST" if body is not None else "GET", headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    @staticmethod
+    def fresh():
+        return "usr_" + uuid.uuid4().hex[:12], "READER-" + uuid.uuid4().hex[:12].upper()
+
+    def test_phone_first_after_a_reset_does_not_lock_out_the_keeper_or_the_phone(self):
+        uid, key = self.fresh()
+        stale = "dev_" + uuid.uuid4().hex  # the phone's token, lost with the wiped database
+        # the phone, still open, reads and saves first: this creates the account on the fly
+        self.assertEqual(self.call("/api/novels", token=stale, user_id=uid)[0], 200)
+        status, _ = self.call("/api/settings", {"user_id": uid, "font_size": 21}, token=stale)
+        self.assertEqual(status, 200, "the phone's next save was refused: the on-the-fly account locked it out")
+        # the keeper reads the state and restores with the real sync key
+        status, st = self.call("/api/sync/state", user_id=uid, sync_key=key)
+        self.assertEqual(status, 200, "keeper's state read refused after a phone touched the server first")
+        status, res = self.call("/api/restore", {"user_id": uid, "sync_key": key,
+                                                 "backup_data": {"novels": [], "volumes": [], "chapters": [], "progress": []}})
+        self.assertEqual(status, 200, res)
+        # the restore claimed the account with the real key, under the same id
+        self.assertTrue(database.sync_key_matches(uid, key))
+        self.assertFalse(database.is_unclaimed(uid))
+        # and from now on it is protected again: the stale token is refused, the real key is not
+        self.assertEqual(self.call("/api/novels", token=stale, user_id=uid)[0], 401)
+        self.assertEqual(self.call("/api/novels", user_id=uid, sync_key=key)[0], 200)
+
+    def test_phone_relink_claims_the_on_the_fly_account_and_keeps_its_id(self):
+        uid, key = self.fresh()
+        self.assertEqual(self.call("/api/novels", token="dev_gone", user_id=uid)[0], 200)
+        self.assertTrue(database.is_unclaimed(uid))
+        token = "dev_" + uuid.uuid4().hex
+        status, res = self.call("/api/auth/register-device", {"sync_key": key, "user_id": uid, "device_token": token})
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res["user_id"], uid, "relink moved the phone to a new account instead of claiming its own")
+        self.assertEqual(self.call("/api/novels", token=token, user_id=uid)[0], 200)
+        self.assertEqual(self.call("/api/novels", token="dev_gone", user_id=uid)[0], 401)
+
+    def test_a_claimed_account_cannot_be_claimed_again(self):
+        uid, key = self.fresh()
+        token = "dev_" + uuid.uuid4().hex
+        status, res = self.call("/api/auth/register-device", {"sync_key": key, "device_token": token})
+        owner = res["user_id"]
+        other_key = "READER-" + uuid.uuid4().hex[:12].upper()
+        status, res = self.call("/api/auth/register-device", {"sync_key": other_key, "user_id": owner,
+                                                              "device_token": "dev_" + uuid.uuid4().hex})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(res["user_id"], owner, "someone else's key took over a real account")
+        self.assertTrue(database.sync_key_matches(owner, key))
+        self.assertFalse(database.claim_account(owner, other_key))
+        self.assertEqual(self.call("/api/sync/state", user_id=owner, sync_key=other_key)[0], 401)
+
+
+def http_error(code, body=b'{"error": "nope"}'):
+    return urllib.error.HTTPError("http://x.invalid", code, "err", {}, io.BytesIO(body))
+
+
+class KeeperRound4Tests(unittest.TestCase):
+    def make(self, d, state=None, books=()):
+        def put(name, obj):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                json.dump(obj, f)
+        put("keeper.json", {"base_url": "http://x.invalid", "user_id": "u1", "sync_key": "KEY-AAAA-BBBB", "device_token": "dev_t"})
+        put("state.json", state if state is not None else {"linked": True})
+        os.makedirs(os.path.join(d, "books"), exist_ok=True)
+        for nid in books:
+            put(os.path.join("books", f"{nid}.json"), {"novels": [{"id": nid, "title": f"Book {nid}", "updated_at": 1}],
+                                                       "volumes": [], "chapters": [{"id": "c"}]})
+        return byob_keeper.Keeper(d)
+
+    def log_text(self, d):
+        p = os.path.join(d, "keeper.log")
+        return open(p, encoding="utf-8").read() if os.path.exists(p) else ""
+
+    def test_state_401_relinks_with_the_user_id_and_retries(self):
+        with tempfile.TemporaryDirectory() as d:
+            keeper = self.make(d)
+            calls = []
+
+            def fake_req(method, path, body=None, timeout=60):
+                calls.append((method, path, body))
+                if path.startswith("/health"):
+                    return {"boot_id": "b1"}
+                if path.startswith("/api/sync/state"):
+                    if not any(p == "/api/auth/register-device" for _, p, _ in calls):
+                        raise http_error(401)
+                    return {"exists": True, "novels": [], "progress": [], "settings": {}}
+                if path == "/api/auth/register-device":
+                    return {"success": True, "user_id": "u1"}
+                return {}
+
+            keeper.req = fake_req
+            keeper.run_once()
+            reg = [b for _, p, b in calls if p == "/api/auth/register-device"]
+            self.assertEqual(len(reg), 1, "a 401 on the state read did not relink")
+            self.assertEqual(reg[0].get("user_id"), "u1", "relink did not say which account to claim")
+            self.assertEqual(sum(1 for _, p, _ in calls if p.startswith("/api/sync/state")), 2)
+
+    def test_one_refused_book_copy_does_not_stop_the_restores(self):
+        with tempfile.TemporaryDirectory() as d:
+            keeper = self.make(d, books=["lost"])
+            posts = []
+
+            def fake_req(method, path, body=None, timeout=60):
+                if path.startswith("/health"):
+                    return {"boot_id": "b1"}
+                if path.startswith("/api/sync/state"):
+                    return {"exists": True, "novels": [{"id": "bad", "title": "Bad", "chapter_count": 3, "updated_at": 5}],
+                            "progress": [], "settings": {}}
+                if path.startswith("/api/backup"):
+                    raise http_error(500)
+                if method == "POST":
+                    posts.append(path)
+                    return {"success": True, "applied": {"novels": 1}}
+                return {}
+
+            keeper.req = fake_req
+            res = keeper.run_once()
+            self.assertIn("/api/restore", posts, "one bad book copy ended the pass before the lost book was restored")
+            self.assertEqual(res["restored"], 1)
+            self.assertIn("server refused copy of Bad", self.log_text(d))
+
+    def test_refused_restore_is_counted_warned_and_not_resent_for_an_hour(self):
+        with tempfile.TemporaryDirectory() as d:
+            keeper = self.make(d, books=["lost"])
+            posts = []
+
+            def fake_req(method, path, body=None, timeout=60):
+                if path.startswith("/health"):
+                    return {"boot_id": "b1"}
+                if path.startswith("/api/sync/state"):
+                    return {"exists": True, "novels": [], "progress": [], "settings": {}}
+                if method == "POST" and path == "/api/restore":
+                    posts.append(path)
+                    raise http_error(413, b'{"error": "too big"}')
+                return {}
+
+            keeper.req = fake_req
+            res = keeper.run_once()
+            self.assertEqual(res["refused"], 1)
+            self.assertEqual(len(posts), 1)
+            res = keeper.run_once()
+            self.assertEqual(len(posts), 1, "a refused book was uploaded again on the next pass")
+            self.assertEqual(res["refused"], 1)
+            # past the hour it is tried again
+            keeper.state["refused_until"]["lost"] = 0
+            keeper.run_once()
+            self.assertEqual(len(posts), 2)
+
+    def test_once_exits_non_zero_and_logs_warn_when_a_restore_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make(d, books=["lost"])
+            orig_run, orig_argv = byob_keeper.Keeper.run_once, sys.argv
+            byob_keeper.Keeper.run_once = lambda self: {"books_on_server": 0, "books_kept": 1, "restored": 0, "refused": 1}
+            sys.argv = ["byob_keeper.py", "--data", d, "--once"]
+            try:
+                self.assertEqual(byob_keeper.main(), 1)
+                self.assertIn("warn {", self.log_text(d))
+                byob_keeper.Keeper.run_once = lambda self: {"books_on_server": 1, "books_kept": 1, "restored": 0, "refused": 0}
+                self.assertEqual(byob_keeper.main(), 0)
+            finally:
+                byob_keeper.Keeper.run_once, sys.argv = orig_run, orig_argv
+
+
+if __name__ == "__main__":
+    unittest.main()

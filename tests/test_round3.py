@@ -21,9 +21,23 @@ class OpenNovelOfflineCopyTests(unittest.TestCase):
         self.assertEqual(len(res["alerts"]), 1)
         self.assertIn("not linked", res["alerts"][0])
 
-    def test_404_does_not_claim_an_offline_copy(self):
+    def test_404_with_the_book_saved_says_it_is_only_on_this_device(self):
+        # Round 4 (engine review): a book the server lost opened from the device copy with no sign at all.
         res = run("r3-open-novel", "404-in-idb")
+        self.assertEqual(res["opened"], ["c1"])
+        self.assertEqual(res["noted"], [["missing", True]])
+
+    def test_404_with_no_saved_copy_says_not_found(self):
+        res = run("r3-open-novel", "404-no-copy")
+        self.assertEqual(res["opened"], [])
+        self.assertEqual(len(res["alerts"]), 1)
+        self.assertIn("not found", res["alerts"][0].lower())
+
+    def test_a_live_open_clears_the_saved_copy_mark(self):
+        res = run("r3-open-novel", "live")
+        self.assertEqual(res["opened"], ["c1"])
         self.assertEqual(res["noted"], [])
+        self.assertEqual(res["cleared"], 1, "a live book open left the badge saying SAVED COPY")
 
     def test_stalled_body_settles_after_the_15s_timer_and_opens_the_saved_copy(self):
         res = run("r3-open-novel", "stall-in-idb")
@@ -131,6 +145,49 @@ class BadgeRecoveryTests(unittest.TestCase):
     def test_good_library_load_leaves_a_waiting_save_badge_alone(self):
         res = run_library("seq:mark-local-only,ok")
         self.assertEqual(res["badgeText"], "LOCAL ONLY")
+
+
+@unittest.skipIf(NODE is None, "node is not installed on this machine")
+class SyncPillTests(unittest.TestCase):
+    """Round 4: the sync badge never existed in the page (every updateStatus was a no-op). It is now a pill next to the
+    library count, shown only when something needs attention, and one tap tries again (relinking first if needed)."""
+
+    def test_pill_shows_for_attention_states_and_hides_when_all_is_well(self):
+        res = run_library("seq:401")
+        self.assertFalse(res["pillHidden"], "NOT LINKED pill not shown")
+        self.assertEqual(res["badgeText"], "NOT LINKED")
+        res = run_library("seq:401,ok")
+        self.assertTrue(res["pillHidden"], "pill still shown after a good load")
+
+    def test_tap_on_not_linked_relinks_despite_the_cooldown_and_reloads(self):
+        res = run_library("seq:401,tap")
+        self.assertEqual(res["registers"], 1, "the tap did not relink (cooldown not skipped)")
+        self.assertEqual(res["badgeText"], "SYNCED")
+        self.assertTrue(res["pillHidden"])
+        self.assertEqual(res["novels"], ["a", "b"])
+
+    def test_tap_with_a_failing_relink_keeps_not_linked_and_says_so(self):
+        res = run_library("seq:401,tap-fail")
+        self.assertEqual(res["badgeText"], "NOT LINKED")
+        self.assertFalse(res["pillHidden"])
+        self.assertTrue(any("Could not link" in t for t in res["toastsPerStep"][1]), res["toastsPerStep"])
+
+    def test_coming_back_online_reloads_a_saved_copy_instead_of_saying_online(self):
+        res = run_library("seq:timeout,online")
+        self.assertNotIn(["synced", "ONLINE"], res["statuses"], "ONLINE was put over the saved copy")
+        self.assertEqual(res["badgeText"], "SYNCED")
+        self.assertTrue(res["pillHidden"])
+        self.assertEqual(res["novels"], ["a", "b"])
+
+    def test_missing_book_note_names_the_server(self):
+        res = run_library("seq:note-missing")
+        self.assertEqual(res["badgeText"], "SAVED COPY")
+        self.assertTrue(any("not on the server" in t for t in res["toastsPerStep"][0]), res["toastsPerStep"])
+
+    def test_good_load_clears_a_stale_offline_label(self):
+        res = run_library("seq:mark-offline,ok")
+        self.assertEqual(res["badgeText"], "SYNCED")
+        self.assertTrue(res["pillHidden"])
 
 
 if __name__ == "__main__":

@@ -33,6 +33,9 @@ function makeLocalStorage() {
     const method = (opts && opts.method) || 'GET';
     const p = String(url).split('?')[0];
     calls.push({ method, path: p });
+    if (p === '/api/auth/register-device') {
+      return stepMode === 'tap-fail' ? jsonRes(500, { error: 'waking up' }) : jsonRes(200, { success: true, user_id: 'u1', sync_key: 'KEY-A' });
+    }
     if (p === '/api/restore') {
       restoreBodies.push(JSON.parse(opts.body));
       return jsonRes(200, { success: true, novels_restored: 2 });
@@ -96,7 +99,10 @@ function makeLocalStorage() {
   ctx.IDB.getLibraryMirror = async () => (emptyMirror ? null : { novels: MIRROR_NOVELS.map(n => ({ ...n })), volumes: [], chapters: [], progress: [] });
   const realUpdateStatus = ctx.SyncService.updateStatus.bind(ctx.SyncService);
   const label = { textContent: '' };
-  ctx.document.getElementById = (id) => (id === 'syncStatusText' ? label : (id === 'syncDot' ? { className: '', style: {}, classList: { add() {} } } : (id === 'syncStatusBadge' ? {} : null)));
+  const pill = { hidden: true };
+  ctx.document.getElementById = (id) => (id === 'syncStatusText' ? label : (id === 'syncDot' ? { className: '', style: {}, classList: { add() {} } } : (id === 'syncStatusBadge' ? pill : null)));
+  ctx.Storage.setSyncKey('KEY-A');
+  ctx.Storage.setUserId('u1');
   ctx.SyncService.updateStatus = (st, text) => { statuses.push([st, text]); realUpdateStatus(st, text); };
   ctx.IDB.saveLibraryMirror = async () => {};
   for (const fn of ['renderLibraryGrid', 'renderResumeHero', 'updateMirrorStatus', 'updateOfflineBadges', 'checkSleepTimerResume', 'retryPendingCovers', 'updateDeviceMirror']) App[fn] = () => {};
@@ -109,6 +115,33 @@ function makeLocalStorage() {
     for (const step of seq) {
       // 'mark-local-only': the badge already says a save is waiting, before the next load
       if (step === 'mark-local-only') { label.textContent = 'LOCAL ONLY'; toastsPerStep.push([]); continue; }
+      if (step === 'mark-offline') { ctx.SyncService.updateStatus('offline', 'OFFLINE'); toastsPerStep.push([]); continue; }
+      if (step === 'note-missing') {
+        const before = toasts.length;
+        App.noteOfflineCopy('missing', true);
+        toastsPerStep.push(toasts.slice(before));
+        continue;
+      }
+      // 'online': the phone gets signal back and the server now answers 'ok'
+      if (step === 'online') {
+        stepMode = 'ok';
+        const before = toasts.length;
+        await ctx.SyncService.handleOnline();
+        toastsPerStep.push(toasts.slice(before));
+        continue;
+      }
+      // 'tap' / 'tap-fail': he taps the sync pill (relink cooldown still running), the server then answers 'ok'
+      if (step === 'tap' || step === 'tap-fail') {
+        stepMode = step;
+        const before = toasts.length;
+        ctx.SyncService._relinkAt = Date.now();
+        const origLoad = App.loadLibrary.bind(App);
+        App.loadLibrary = (a) => { stepMode = 'ok'; return origLoad(a); };
+        await App.retrySyncNow();
+        App.loadLibrary = origLoad;
+        toastsPerStep.push(toasts.slice(before));
+        continue;
+      }
       stepMode = step;
       const before = toasts.length;
       ctx.SyncService._relinkAt = 0;
@@ -125,7 +158,8 @@ function makeLocalStorage() {
   }
 
   console.log(JSON.stringify({
-    hung, toastsPerStep, statuses, badgeText: label.textContent,
+    hung, toastsPerStep, statuses, badgeText: label.textContent, pillHidden: pill.hidden,
+    registers: calls.filter(c => c.path === '/api/auth/register-device').length,
     mode,
     calls,
     restoreSent: calls.some(c => c.method === 'POST' && c.path === '/api/restore'),

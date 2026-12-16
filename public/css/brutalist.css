@@ -509,6 +509,26 @@ body {
   border-color: var(--border-color);
 }
 
+/* Sync pill: only shown when something needs attention (offline, a save waiting, not linked, saved copy); tap = try again */
+.sync-attention-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  cursor: pointer;
+  color: var(--text-primary);
+}
+.sync-attention-badge[hidden] {
+  display: none !important;
+}
+.sync-attention-badge .sync-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
 .badge-brutal {
   display: inline-block;
   font-family: var(--font-sans);

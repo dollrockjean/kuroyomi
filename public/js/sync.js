@@ -29,16 +29,28 @@ const SyncService = {
   isOnline: true,
   cloudServerUrl: 'https://byob-webnovel-reader.onrender.com',
 
+  // The device has signal again. A saved copy (or a not-linked device) still on screen is reloaded instead of being
+  // labelled ONLINE; loadLibrary clears the mark itself when the server answers. Returns the reload, if any.
+  handleOnline() {
+    this.isOnline = true;
+    const label = document.getElementById('syncStatusText');
+    const stale = label && ['NOT LINKED', 'SAVED COPY'].includes(label.textContent);
+    let reload = null;
+    if (stale && window.App && typeof App.loadLibrary === 'function') {
+      reload = Promise.resolve(App.loadLibrary(false)).catch(e => console.warn('Library reload after reconnect failed:', e));
+    } else {
+      this.updateStatus('synced', 'ONLINE');
+    }
+    this.flushOfflineQueue();
+    this.resendPendingSettings();
+    return reload;
+  },
+
   async init() {
     // Register online/offline status listeners once
     if (!this._listenersBound) {
       this._listenersBound = true;
-      window.addEventListener('online', () => {
-        this.isOnline = true;
-        this.updateStatus('synced', 'ONLINE');
-        this.flushOfflineQueue();
-        this.resendPendingSettings();
-      });
+      window.addEventListener('online', () => this.handleOnline());
       window.addEventListener('offline', () => {
         this.isOnline = false;
         this.updateStatus('offline', 'OFFLINE');
@@ -196,6 +208,8 @@ const SyncService = {
       dot.style.background = '#ef4444';
       label.textContent = text || 'OFFLINE';
     }
+    // The pill only shows when something needs his attention; all-good states keep the library header clean.
+    badge.hidden = state !== 'offline';
   },
 
   async pairDeviceWithKey(syncKey, remember = true) {

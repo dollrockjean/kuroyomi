@@ -2071,7 +2071,47 @@ const App = {
     if (topBadge) topBadge.style.display = offline ? 'inline-flex' : 'none';
   },
 
+  // The sync pill shows only when something needs attention (offline, a save waiting, not linked, saved copy).
+  // One tap tries again now: it links this device again if the server refused it, sends waiting saves and reloads
+  // the library, instead of telling him to reload the app.
+  async retrySyncNow() {
+    if (this._retryingSync) return;
+    const label = document.getElementById('syncStatusText');
+    const before = label ? label.textContent : '';
+    if (!navigator.onLine) {
+      this.showToast('No connection on this device yet.');
+      return;
+    }
+    this._retryingSync = true;
+    try {
+      SyncService.updateStatus('syncing', 'TRYING...');
+      if (before === 'NOT LINKED') {
+        SyncService._relinkAt = 0; // he asked for it: skip the relink cooldown once
+        const linked = await SyncService.relinkDevice();
+        if (!linked) {
+          SyncService.updateStatus('offline', 'NOT LINKED');
+          this.showToast('Could not link this device yet. Try again in a minute.');
+          return;
+        }
+      }
+      try { await SyncService.flushOfflineQueue(); } catch (e) { console.warn('Retry: sending waiting saves failed:', e); }
+      await this.loadLibrary(false);
+      const after = document.getElementById('syncStatusText');
+      if (after && after.textContent === 'TRYING...') {
+        const waiting = (Storage.getOfflineProgressQueue() || []).length > 0;
+        SyncService.updateStatus(waiting ? 'offline' : 'synced', waiting ? 'LOCAL ONLY' : 'SYNCED');
+      }
+    } finally {
+      this._retryingSync = false;
+    }
+  },
+
   bindNetworkEvents() {
+    const syncPill = document.getElementById('syncStatusBadge');
+    if (syncPill && !syncPill._retryBound) {
+      syncPill._retryBound = true;
+      syncPill.addEventListener('click', () => this.retrySyncNow());
+    }
     let startupGracePeriod = true;
     setTimeout(() => { startupGracePeriod = false; }, 6000);
 
@@ -2151,9 +2191,23 @@ const App = {
     this._offlineCopyNoted = key;
     const why = reason === 'unlinked'
       ? 'This device is not linked to your library right now.'
-      : 'Could not reach your library (the free server may be waking up).';
+      : reason === 'missing'
+        ? 'This book is not on the server right now (it may come back after the server restarts).'
+        : 'Could not reach your library (the free server may be waking up).';
     this.showToast(hasCopy ? `${why} Showing the copy saved on this device.`
       : `${why} Nothing is saved on this device yet. Try again in a minute.`);
+  },
+
+  // The server answered with live data again (the library or a book): a badge still saying the saved copy is shown
+  // is now wrong. Other states (a save still waiting, LOCAL ONLY) are left alone: a good read does not mean they were sent.
+  clearOfflineCopy() {
+    this._offlineCopyNoted = null; // the next failure is worth saying again
+    const label = document.getElementById('syncStatusText');
+    // OFFLINE too: a server asleep at startup made init say OFFLINE although the phone had signal.
+    if (label && ['NOT LINKED', 'SAVED COPY', 'OFFLINE'].includes(label.textContent)
+        && window.SyncService && SyncService.updateStatus) {
+      SyncService.updateStatus('synced', 'SYNCED');
+    }
   },
 
   async loadLibrary(allowAutoRestore = true) {
@@ -2211,14 +2265,7 @@ const App = {
         }
       }
       if (serverListed) {
-        this._offlineCopyNoted = null; // the next failure is worth saying again
-        // The server answered: a badge still saying the saved copy is shown is now wrong. Other states (a save still
-        // waiting, LOCAL ONLY) are left alone: a good library load does not mean they were sent.
-        const label = document.getElementById('syncStatusText');
-        if (label && (label.textContent === 'NOT LINKED' || label.textContent === 'SAVED COPY')
-            && window.SyncService && SyncService.updateStatus) {
-          SyncService.updateStatus('synced', 'SYNCED');
-        }
+        this.clearOfflineCopy();
       }
 
       // 2. Offline / Local Mirror Fallback from IndexedDB

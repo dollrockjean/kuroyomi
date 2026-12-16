@@ -991,6 +991,7 @@ const scenarios = {
     const noted = [];
     const alerts = [];
     const opened = [];
+    let cleared = 0;
     const fakeSetTimeout = (fn, ms, ...a) => {
       if (!(ms >= 15000)) return setTimeout(fn, ms, ...a);
       const t = { fn, ms, cleared: false };
@@ -1002,7 +1003,8 @@ const scenarios = {
     const ctx = makeContext([['reader.js', 'Reader']], {
       setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
       alert: m => alerts.push(String(m)),
-      App: { showLoading() {}, hideLoading() {}, showToast() {}, switchView() {}, noteOfflineCopy: (r, c) => noted.push([r, c]) },
+      App: { showLoading() {}, hideLoading() {}, showToast() {}, switchView() {}, noteOfflineCopy: (r, c) => noted.push([r, c]),
+        clearOfflineCopy: () => { cleared++; } },
       Storage: { getUserId: () => 'u1', getLocalProgress: () => null, saveLocalProgress() {} },
       SyncService: { currentUserId: 'u1', syncReadingProgress() {} },
       TTSEngine: { refreshParagraphs() {} },
@@ -1010,6 +1012,7 @@ const scenarios = {
       fetch: (url, opts) => {
         if (mode.startsWith('401')) return Promise.resolve({ ok: false, status: 401, json: async () => ({ error: 'x' }) });
         if (mode.startsWith('404')) return Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'Novel not found' }) });
+        if (mode === 'live') return Promise.resolve({ ok: true, status: 200, json: async () => ({ novel: { id: 'n1', title: 'N' }, volumes: [], chapters: [{ id: 'c1' }], progress: null }) });
         return Promise.resolve({ ok: true, status: 200, json: () => new Promise((_, rej) => { opts.signal.addEventListener('abort', () => rej(new Error('aborted'))); }) });
       },
     });
@@ -1024,7 +1027,7 @@ const scenarios = {
     } else {
       await run;
     }
-    return { hung, noted, alerts, opened, currentNovel: R.currentNovel && R.currentNovel.id };
+    return { hung, noted, alerts, opened, cleared, currentNovel: R.currentNovel && R.currentNovel.id };
   },
 
   // relinkDevice cooldown. mode: 503 | throws | 400 | success-false. Register answers per mode, never links.
