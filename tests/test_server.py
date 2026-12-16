@@ -107,7 +107,7 @@ class NovelReaderIntegrationTests(unittest.TestCase):
         sample_books.seed_demo_novel(user_id)
 
         # Novel list now reflects the seeded novel
-        with urllib.request.urlopen(f"{BASE_URL}/api/novels?user_id={user_id}") as resp:
+        with urllib.request.urlopen(f"{BASE_URL}/api/novels?user_id={user_id}&sync_key={self.sync_key_of(user_id)}") as resp:
             data = json.loads(resp.read().decode('utf-8'))
             novels = data.get("novels", [])
             self.assertEqual(len(novels), 1)
@@ -120,10 +120,10 @@ class NovelReaderIntegrationTests(unittest.TestCase):
         """Test exact chapter, paragraph, and scroll percentage saving and instant retrieval."""
         user_id = "test_user_reader"
         # Get novel details to find a chapter ID
-        with urllib.request.urlopen(f"{BASE_URL}/api/novels?user_id={user_id}") as resp:
+        with urllib.request.urlopen(f"{BASE_URL}/api/novels?user_id={user_id}&sync_key={self.sync_key_of(user_id)}") as resp:
             novel_id = json.loads(resp.read().decode('utf-8'))["novels"][0]["id"]
 
-        with urllib.request.urlopen(f"{BASE_URL}/api/novels/{novel_id}?user_id={user_id}") as resp:
+        with urllib.request.urlopen(f"{BASE_URL}/api/novels/{novel_id}?user_id={user_id}&sync_key={self.sync_key_of(user_id)}") as resp:
             novel_details = json.loads(resp.read().decode('utf-8'))
             vol_id = novel_details["volumes"][0]["id"]
             ch_id = novel_details["chapters"][2]["id"] # Chapter 3
@@ -150,7 +150,7 @@ class NovelReaderIntegrationTests(unittest.TestCase):
             self.assertTrue(data.get("success"))
 
         # Fetch last-read for the resume hero banner
-        with urllib.request.urlopen(f"{BASE_URL}/api/last-read?user_id={user_id}") as resp:
+        with urllib.request.urlopen(f"{BASE_URL}/api/last-read?user_id={user_id}&sync_key={self.sync_key_of(user_id)}") as resp:
             last_read = json.loads(resp.read().decode('utf-8'))["last_read"]
             self.assertIsNotNone(last_read)
             self.assertEqual(last_read["novel_id"], novel_id)
@@ -184,7 +184,7 @@ class NovelReaderIntegrationTests(unittest.TestCase):
         with urllib.request.urlopen(req) as resp:
             self.assertTrue(json.loads(resp.read().decode('utf-8')).get("success"))
 
-        with urllib.request.urlopen(f"{BASE_URL}/api/settings?user_id={user_id}") as resp:
+        with urllib.request.urlopen(f"{BASE_URL}/api/settings?user_id={user_id}&sync_key={self.sync_key_of(user_id)}") as resp:
             data = json.loads(resp.read().decode('utf-8'))["settings"]
             self.assertEqual(data["theme"], "cyber-terminal")
             self.assertEqual(data["font_family"], "dyslexic")
@@ -251,7 +251,7 @@ class NovelReaderIntegrationTests(unittest.TestCase):
             novel_id = data.get("novel_id")
 
         # Verify novel details and sequential chapter indices
-        with urllib.request.urlopen(f"{BASE_URL}/api/novels/{novel_id}?user_id={user_id}") as resp:
+        with urllib.request.urlopen(f"{BASE_URL}/api/novels/{novel_id}?user_id={user_id}&sync_key={self.sync_key_of(user_id)}") as resp:
             novel_data = json.loads(resp.read().decode('utf-8'))
             self.assertEqual(len(novel_data["volumes"]), 2)
             self.assertEqual(len(novel_data["chapters"]), 4)

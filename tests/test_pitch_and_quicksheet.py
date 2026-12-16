@@ -153,7 +153,7 @@ class PitchAndQuickSheetTests(unittest.TestCase):
         self.assertTrue(res_post.get("success"))
 
         # Retrieve settings via GET /api/settings?user_id=...
-        h_get = create_mock_handler(f"/api/settings?user_id={user_id}", "GET")
+        h_get = create_mock_handler(f"/api/settings?user_id={user_id}", "GET", headers={"X-Device-Token": _link_device(user_id)})
         h_get.do_GET()
         res_get = json.loads(h_get.wfile.getvalue().decode('utf-8'))
         self.assertIn("settings", res_get)
@@ -170,7 +170,7 @@ class PitchAndQuickSheetTests(unittest.TestCase):
         sample_books.seed_demo_novel(uid)
 
         # Query novels
-        h = create_mock_handler(f"/api/novels?user_id={uid}", "GET")
+        h = create_mock_handler(f"/api/novels?user_id={uid}", "GET", headers={"X-Device-Token": _link_device(uid)})
         h.do_GET()
         res = json.loads(h.wfile.getvalue().decode('utf-8'))
         self.assertIn("novels", res)

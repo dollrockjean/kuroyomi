@@ -86,7 +86,7 @@ class SecurityTests(unittest.TestCase):
     def victim_book(self, body_html="<p>Hello there.</p>"):
         status, data, _ = self.upload(self.a["user"], self.a["token"], make_epub("Victim Book " + uuid.uuid4().hex[:6], body_html))
         self.assertEqual(status, 200, data)
-        _, detail, _ = self.call("GET", f"/api/novels/{data['novel_id']}?user_id={self.a['user']}")
+        _, detail, _ = self.call("GET", f"/api/novels/{data['novel_id']}?user_id={self.a['user']}", token=self.a["token"])
         return data["novel_id"], detail
 
     # ---- stored XSS
@@ -163,7 +163,7 @@ class SecurityTests(unittest.TestCase):
         # attacker claims to be the victim
         status, _, _ = self.call("POST", "/api/novels/cover", {"novel_id": novel_id, "user_id": self.a["user"], "cover_data": cover}, token=self.b["token"])
         self.assertEqual(status, 401)
-        _, after, _ = self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}")
+        _, after, _ = self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}", token=self.a["token"])
         self.assertEqual(after["novel"]["cover_data"], before)
 
     def test_13_cover_must_be_an_image_data_url(self):
@@ -175,9 +175,9 @@ class SecurityTests(unittest.TestCase):
     def test_14_delete_needs_the_owner(self):
         novel_id, _ = self.victim_book()
         self.assertEqual(self.call("POST", "/api/novels/delete", {"novel_id": novel_id, "user_id": self.a["user"]})[0], 401)
-        self.assertEqual(self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}")[0], 200)
+        self.assertEqual(self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}", token=self.a["token"])[0], 200)
         self.assertEqual(self.call("POST", "/api/novels/delete", {"novel_id": novel_id, "user_id": self.a["user"]}, token=self.a["token"])[0], 200)
-        self.assertEqual(self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}")[0], 404)
+        self.assertEqual(self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}", token=self.a["token"])[0], 404)
 
     def test_15_restore_and_unlink_need_the_owner_or_the_sync_key(self):
         backup = {"novels": [], "volumes": [], "chapters": [], "progress": []}
@@ -202,7 +202,7 @@ class SecurityTests(unittest.TestCase):
         cid, vid = detail["chapters"][0]["id"], detail["volumes"][0]["id"]
         self.assertEqual(self.call("POST", "/api/progress", {"user_id": "guest", "novel_id": novel_id, "chapter_id": cid, "volume_id": vid})[0], 200)
         stranger = self.register("stranger")
-        _, data, _ = self.call("GET", f"/api/last-read?user_id={stranger['user']}")
+        _, data, _ = self.call("GET", f"/api/last-read?user_id={stranger['user']}", token=stranger["token"])
         self.assertIsNone(data["last_read"])
 
     def test_22_errors_do_not_echo_internals(self):
@@ -230,7 +230,7 @@ class SecurityTests(unittest.TestCase):
         base = {"user_id": self.a["user"], "novel_id": novel_id, "chapter_id": detail["chapters"][0]["id"], "volume_id": detail["volumes"][0]["id"]}
         self.assertEqual(self.call("POST", "/api/progress", {**base, "scroll_percent": "NaN"}, token=self.a["token"])[0], 400)
         self.assertEqual(self.call("POST", "/api/progress", {**base, "scroll_percent": 5000, "paragraph_index": -9}, token=self.a["token"])[0], 200)
-        _, d, _ = self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}")
+        _, d, _ = self.call("GET", f"/api/novels/{novel_id}?user_id={self.a['user']}", token=self.a["token"])
         self.assertEqual((d["progress"]["scroll_percent"], d["progress"]["paragraph_index"]), (100.0, 0))
 
     def test_32_oversized_json_body_is_rejected(self):

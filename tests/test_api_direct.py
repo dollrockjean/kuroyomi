@@ -103,12 +103,12 @@ class ApiDirectTests(unittest.TestCase):
         import sample_books
         sample_books.seed_demo_novel(user_id)
 
-        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET")
+        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_novels.do_GET()
         novels = json.loads(h_novels.wfile.getvalue().decode('utf-8'))["novels"]
         novel_id = novels[0]["id"]
 
-        h_detail = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET")
+        h_detail = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_detail.do_GET()
         detail = json.loads(h_detail.wfile.getvalue().decode('utf-8'))
         vol_id = detail["volumes"][0]["id"]
@@ -130,7 +130,7 @@ class ApiDirectTests(unittest.TestCase):
         self.assertTrue(json.loads(h_prog.wfile.getvalue().decode('utf-8'))["success"])
 
         # Fetch last read
-        h_last = create_mock_handler(f"/api/last-read?user_id={user_id}", "GET")
+        h_last = create_mock_handler(f"/api/last-read?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_last.do_GET()
         last_read = json.loads(h_last.wfile.getvalue().decode('utf-8'))["last_read"]
         self.assertEqual(last_read["novel_id"], novel_id)
@@ -144,11 +144,11 @@ class ApiDirectTests(unittest.TestCase):
         sample_books.seed_demo_novel(user_id)
 
         # Get novel details
-        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET")
+        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_novels.do_GET()
         novel_id = json.loads(h_novels.wfile.getvalue().decode('utf-8'))["novels"][0]["id"]
 
-        h_detail = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET")
+        h_detail = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_detail.do_GET()
         chapters = json.loads(h_detail.wfile.getvalue().decode('utf-8'))["chapters"]
 
@@ -187,7 +187,7 @@ class ApiDirectTests(unittest.TestCase):
         h_set.do_POST()
         self.assertTrue(json.loads(h_set.wfile.getvalue().decode('utf-8'))["success"])
 
-        h_get = create_mock_handler(f"/api/settings?user_id={user_id}", "GET")
+        h_get = create_mock_handler(f"/api/settings?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_get.do_GET()
         saved = json.loads(h_get.wfile.getvalue().decode('utf-8'))["settings"]
         self.assertEqual(saved["theme"], "sepia-parchment")
@@ -276,7 +276,7 @@ class ApiDirectTests(unittest.TestCase):
         self.assertEqual(res3["volumes_added"], 1)
 
         # Verify novel has 3 volumes and 3 chapters (global indices 1, 2, 3)
-        h_verify = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET")
+        h_verify = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_verify.do_GET()
         final_data = json.loads(h_verify.wfile.getvalue().decode('utf-8'))
         self.assertEqual(len(final_data["volumes"]), 3)
@@ -353,7 +353,7 @@ class ApiDirectTests(unittest.TestCase):
         self.assertEqual(r2["total_chapters"], 5)
 
         # Verify database chapters are exactly 5, numbered 1 through 5
-        h_chk = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET")
+        h_chk = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_chk.do_GET()
         chk_data = json.loads(h_chk.wfile.getvalue().decode('utf-8'))
         self.assertEqual(len(chk_data["chapters"]), 5)
@@ -366,7 +366,7 @@ class ApiDirectTests(unittest.TestCase):
         import sample_books
         sample_books.seed_demo_novel(user_id)
 
-        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET")
+        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_novels.do_GET()
         novel_id = json.loads(h_novels.wfile.getvalue().decode('utf-8'))["novels"][0]["id"]
 
@@ -376,7 +376,7 @@ class ApiDirectTests(unittest.TestCase):
         self.assertTrue(json.loads(h_del.wfile.getvalue().decode('utf-8'))["success"])
 
         # Check novel no longer exists
-        h_novels2 = create_mock_handler(f"/api/novels?user_id={user_id}", "GET")
+        h_novels2 = create_mock_handler(f"/api/novels?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_novels2.do_GET()
         novels2 = json.loads(h_novels2.wfile.getvalue().decode('utf-8'))["novels"]
         self.assertEqual(len(novels2), 0)
@@ -446,7 +446,7 @@ class ApiDirectTests(unittest.TestCase):
         self.assertTrue(cover_res["success"])
 
         # Verify cover updated in novel query
-        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET")
+        h_novels = create_mock_handler(f"/api/novels?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_novels.do_GET()
         novels = json.loads(h_novels.wfile.getvalue().decode('utf-8'))["novels"]
         matched = [n for n in novels if n["id"] == novel_id]
@@ -511,7 +511,7 @@ class ApiDirectTests(unittest.TestCase):
         novel_id = res["novel_id"]
 
         # Fetch novel detail and verify volume and chapter sequencing
-        h_novel = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET")
+        h_novel = create_mock_handler(f"/api/novels/{novel_id}?user_id={user_id}", "GET", headers=auth_headers(user_id))
         h_novel.do_GET()
         novel_detail = json.loads(h_novel.wfile.getvalue().decode('utf-8'))
         

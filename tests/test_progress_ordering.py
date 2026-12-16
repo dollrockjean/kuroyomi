@@ -9,7 +9,11 @@ class MockHandler:
     def __init__(self):
         self.sent_json = None
         self.sent_status = 200
-        self.headers = {}
+        # The real app proves ownership with the linked device's token on every read of its own book.
+        self.headers = {"X-Device-Token": ProgressOrderingTests.token}
+
+    reads_open = staticmethod(server.NovelReaderHandler.reads_open)
+    is_authorized = server.NovelReaderHandler.is_authorized
 
     def send_json(self, data, status=200):
         self.sent_json = data
@@ -29,6 +33,8 @@ class ProgressOrderingTests(unittest.TestCase):
         os.environ["READER_DB_PATH"] = cls.test_db
         database.init_db()
         cls.user_id = database.get_or_create_user("READER-ORDERTEST", "Order Test")
+        cls.token = "dev_order_test"
+        database.register_device(cls.user_id, cls.token, "Test Device", "unittest", True)
         cls.novel_id = sample_books.seed_demo_novel(cls.user_id)
         conn = database.get_db()
         cur = conn.cursor()
