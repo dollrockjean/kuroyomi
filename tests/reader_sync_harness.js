@@ -810,9 +810,11 @@ const scenarios = {
       '400json': { ok: false, status: 400, json: async () => ({ error: 'bad' }) },
       '200nosuccess': { ok: true, status: 200, json: async () => ({ success: false }) },
       'old503': { ok: false, status: 503, json: async () => { throw new SyntaxError('Unexpected token <'); } },
+      'ancient503': { ok: false, status: 503, json: async () => { throw new SyntaxError('Unexpected token <'); } },
     };
     ctx.fetch = async () => Object.assign({}, answers[mode]);
-    const queuedAt = mode === 'old503' ? Date.now() - 4 * 24 * 3600 * 1000 : Date.now();
+    const queuedAt = mode === 'old503' ? Date.now() - 4 * 24 * 3600 * 1000
+      : mode === 'ancient503' ? Date.now() - 46 * 24 * 3600 * 1000 : Date.now();
     S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', volume_id: 'v', chapter_id: 'c', paragraph_index: 1, scroll_percent: 5, client_ts: 1000, queued_at: queuedAt }]);
     const history = [];
     for (let i = 0; i < 10; i++) {

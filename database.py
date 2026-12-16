@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import math
 import json
 import time
 import uuid
@@ -657,15 +658,23 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
     # Settings keep the time they were really saved, and never replace newer ones the server already has (same rule
     # as reading positions above). Stamping a restored snapshot "now" (a phone's auto-restore after a free-tier
     # reset) rolled settings back and made every device's newer change lose to it.
-    settings_at = now
+    # A snapshot with no usable time (0, missing, not a number) counts as never set: it only fills an account whose
+    # settings were never set either, and never replaces real ones.
+    settings_at = 0.0
+    if not isinstance(settings, dict):
+        settings = None
     if settings:
         try:
-            settings_at = min(float(settings.get("updated_at") or 0) or now, now)
+            settings_at = float(settings.get("updated_at") or 0)
         except (TypeError, ValueError):
-            settings_at = now
+            settings_at = 0.0
+        if not math.isfinite(settings_at) or settings_at <= 0:
+            settings_at = 0.0
+        settings_at = min(settings_at, now)
         cur.execute("SELECT updated_at FROM user_settings WHERE user_id = ?", (user_id,))
         have = cur.fetchone()
-        if have and (have["updated_at"] or 0) >= settings_at:
+        have_at = (have["updated_at"] or 0) if have else 0
+        if have_at > 0 and have_at >= settings_at:
             settings = None
     if settings:
         cur.execute("""

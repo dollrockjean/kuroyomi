@@ -234,6 +234,28 @@ class RestoredSettingsTests(_LiveServer):
         self.assertEqual(row["font_size"], 12)
         self.assertEqual(row["updated_at"], 1_000_000_000, "the restored snapshot was stamped as if saved just now")
 
+    def test_a_snapshot_with_no_time_never_replaces_real_settings(self):
+        # Gemini cold read: a never-set snapshot (updated_at 0) was stamped now and replaced real settings.
+        for stamp in (0, None, "nan", "junk"):
+            with self.subTest(stamp=stamp):
+                uid = self.account_with_settings(25, 1_000_000_000)
+                database.import_backup_data(self.backup(12, stamp), uid)
+                self.assertEqual(self.settings_row(uid)["font_size"], 25)
+
+    def test_a_snapshot_with_no_time_still_fills_a_fresh_account(self):
+        uid = self.account_with_settings(19, 0)
+        database.import_backup_data(self.backup(12, 0), uid)
+        self.assertEqual(self.settings_row(uid)["font_size"], 12)
+
+    def test_a_malformed_settings_value_does_not_abort_the_restore(self):
+        uid = self.account_with_settings(19, 0)
+        for bad in ([1, 2], "x", True):
+            with self.subTest(bad=bad):
+                data = self.backup(12, 1)
+                data["settings"] = bad
+                database.import_backup_data(data, uid)
+                self.assertEqual(self.settings_row(uid)["font_size"], 19)
+
     def test_a_newer_snapshot_still_wins_and_a_future_stamp_is_capped(self):
         uid = self.account_with_settings(19, 1_000_000_000)
         database.import_backup_data(self.backup(14, 1_500_000_000), uid)

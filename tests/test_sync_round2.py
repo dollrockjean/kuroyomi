@@ -38,6 +38,10 @@ class QueueStrikeTests(unittest.TestCase):
         # 3+ days offline was dropped after 8 flushes against a server that was only waking up.
         self.assertEqual(self.tries("old503"), [0] * 10)
 
+    def test_a_save_older_than_45_days_is_bounded_even_by_outages(self):
+        # Gemini cold read: with no age rule at all a save could be retried forever against a broken proxy.
+        self.assertEqual(self.tries("ancient503"), [1, 2, 3, 4, 5, 6, 7] + ["dropped"] * 3)
+
 
 @unittest.skipIf(NODE is None, "node is not installed on this machine")
 class Foreign401Tests(unittest.TestCase):
