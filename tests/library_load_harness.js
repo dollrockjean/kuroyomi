@@ -107,6 +107,8 @@ function makeLocalStorage() {
   const toastsPerStep = [];
   if (seq) {
     for (const step of seq) {
+      // 'mark-local-only': the badge already says a save is waiting, before the next load
+      if (step === 'mark-local-only') { label.textContent = 'LOCAL ONLY'; toastsPerStep.push([]); continue; }
       stepMode = step;
       const before = toasts.length;
       ctx.SyncService._relinkAt = 0;

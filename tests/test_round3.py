@@ -4,6 +4,7 @@ server read gate in test_read_gate.py. Scenarios run in tests/reader_sync_harnes
 import unittest
 
 from tests.test_reader_sync_audit import run, NODE
+from tests.test_library_load_guard import run as run_library
 
 
 @unittest.skipIf(NODE is None, "node is not installed on this machine")
@@ -108,6 +109,28 @@ class ReconcileErrorFieldTests(unittest.TestCase):
         res = run("r3-reconcile-error", "push-401-relink-fails")
         self.assertEqual(res["result"]["pushed"], 0)
         self.assertEqual(res["progressPosts"], 1)
+
+
+@unittest.skipIf(NODE is None, "node is not installed on this machine")
+class BadgeRecoveryTests(unittest.TestCase):
+    """Cold review (Gemini, round 3): the badge stayed on NOT LINKED / SAVED COPY, with a red dot, after recovery."""
+
+    def test_red_dot_clears_when_back_online(self):
+        res = run("r3-dot")
+        self.assertEqual(res["red"], "#ef4444")
+        self.assertEqual(res["afterOnline"], "", "the dot stayed red after coming back online")
+        self.assertEqual(res["afterSyncing"], "")
+
+    def test_good_library_load_resets_the_saved_copy_badge(self):
+        for first, shown in (("timeout", "SAVED COPY"), ("401", "NOT LINKED")):
+            with self.subTest(first=first):
+                res = run_library("seq:%s,ok" % first)
+                self.assertIn(["offline", shown], res["statuses"])
+                self.assertEqual(res["badgeText"], "SYNCED", "badge still said the saved copy was shown")
+
+    def test_good_library_load_leaves_a_waiting_save_badge_alone(self):
+        res = run_library("seq:mark-local-only,ok")
+        self.assertEqual(res["badgeText"], "LOCAL ONLY")
 
 
 if __name__ == "__main__":

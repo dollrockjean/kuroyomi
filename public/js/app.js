@@ -2210,7 +2210,16 @@ const App = {
           clearTimeout(timer);
         }
       }
-      if (serverListed) this._offlineCopyNoted = null; // the next failure is worth saying again
+      if (serverListed) {
+        this._offlineCopyNoted = null; // the next failure is worth saying again
+        // The server answered: a badge still saying the saved copy is shown is now wrong. Other states (a save still
+        // waiting, LOCAL ONLY) are left alone: a good library load does not mean they were sent.
+        const label = document.getElementById('syncStatusText');
+        if (label && (label.textContent === 'NOT LINKED' || label.textContent === 'SAVED COPY')
+            && window.SyncService && SyncService.updateStatus) {
+          SyncService.updateStatus('synced', 'SYNCED');
+        }
+      }
 
       // 2. Offline / Local Mirror Fallback from IndexedDB
       if (!novelsData || !novelsData.novels || novelsData.novels.length === 0) {

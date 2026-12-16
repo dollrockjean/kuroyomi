@@ -971,6 +971,20 @@ const scenarios = {
 
   // Reader.openNovel with the server refusing/stalling. mode: 401-in-idb | 401-no-copy | 404-in-idb | stall-in-idb
   // The 15000 ms timer is fake (fired by this scenario); a real 2 s race reports hung:true instead of hanging.
+  // The sync dot is painted red for offline; coming back (ONLINE, SYNCED, SYNCING) must clear it.
+  async 'r3-dot'() {
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const { label, dot } = makeBadge(ctx);
+    const Sync = ctx.SyncService;
+    Sync.updateStatus('offline', 'OFFLINE');
+    const red = dot.style.background;
+    Sync.updateStatus('synced', 'ONLINE');
+    const afterOnline = dot.style.background;
+    Sync.updateStatus('offline', 'SAVED COPY');
+    Sync.updateStatus('syncing', 'SYNCING...');
+    return { red, afterOnline, afterSyncing: dot.style.background, label: label.textContent };
+  },
+
   async 'r3-open-novel'() {
     const mode = process.argv[3];
     const timers = [];

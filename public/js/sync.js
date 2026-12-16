@@ -185,6 +185,8 @@ const SyncService = {
     if (!badge || !dot || !label) return;
 
     dot.className = 'sync-dot';
+    // Only the offline state paints the dot red; every other state clears it, or it stayed red after coming back.
+    if (state !== 'offline') dot.style.background = '';
     if (state === 'syncing') {
       dot.classList.add('syncing');
       label.textContent = text || 'SYNCING...';
