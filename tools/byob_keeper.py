@@ -88,6 +88,9 @@ class Keeper:
         headers = {"Content-Type": "application/json", "User-Agent": "BYoB-Keeper/1"}
         if self.cfg.get("device_token"):
             headers["X-Device-Token"] = self.cfg["device_token"]
+        if self.cfg.get("sync_key"):
+            # In a header, not the query string: the host logs request lines, and this key opens the whole library.
+            headers["X-Sync-Key"] = self.cfg["sync_key"]
         r = urllib.request.Request(url, data=data, method=method, headers=headers)
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -115,8 +118,7 @@ class Keeper:
             return None
 
     def q(self, **kw):
-        kw.setdefault("user_id", self.uid)
-        kw.setdefault("sync_key", self.cfg["sync_key"])
+        kw.setdefault("user_id", self.uid)  # the sync key goes in the X-Sync-Key header (see req), never the URL
         return urllib.parse.urlencode(kw)
 
     def link(self):
@@ -221,8 +223,11 @@ class Keeper:
             self.link()
             self.state["linked"] = True
             st = self.req("GET", "/api/sync/state?" + self.q())
-        if not st.get("exists"):
+        if not st.get("exists") or st.get("unclaimed"):
+            # Missing, or made on the fly after a restart and not claimed yet: linking with the sync key claims it
+            # (until then a stranger who knows the id could act on it).
             self.link()
+            self.state["linked"] = True
             st = self.req("GET", "/api/sync/state?" + self.q())
         elif not self.state.get("linked"):
             self.link()
@@ -233,19 +238,26 @@ class Keeper:
         same_boot = boot and boot == self.state.get("boot_id")
         seen_before = set(self.state.get("server_books") or [])
 
-        # 1. pull new or changed books
+        # 1. pull new or changed books. A copy the server would not send leaves this PC's copy stale or missing: that is
+        # the job failing, so it is counted and the pass is not "ok" (it used to log one line and report ok, exit 0).
+        failed_copies = 0
+        failed_sends = 0
         for nid, n in server_books.items():
             lb = local.get(nid)
             if (not lb or lb["chapters"] != n.get("chapter_count") or (n.get("updated_at") or 0) > lb["updated_at"] + 1
                     or bool(n.get("has_cover")) != lb["has_cover"]):
                 b = self.get_one(f"copy of {n.get('title') or nid}", "/api/backup?" + self.q(novel_id=nid), timeout=300)
-                if b and b.get("novels"):
-                    if os.path.exists(self.book_path(nid)):
-                        shutil.copy2(self.book_path(nid), self.book_path(nid) + ".prev")
-                    b.pop("progress", None)
-                    b.pop("settings", None)
-                    write_json(self.book_path(nid), b)
-                    log(self.dir, f"saved {n.get('title')} ({len(b.get('chapters') or [])} chapters)")
+                if not (b and b.get("novels")):
+                    failed_copies += 1
+                    if b is not None:
+                        log(self.dir, f"server sent no copy of {n.get('title') or nid}: {why_not(b)}")
+                    continue
+                if os.path.exists(self.book_path(nid)):
+                    shutil.copy2(self.book_path(nid), self.book_path(nid) + ".prev")
+                b.pop("progress", None)
+                b.pop("settings", None)
+                write_json(self.book_path(nid), b)
+                log(self.dir, f"saved {n.get('title')} ({len(b.get('chapters') or [])} chapters)")
 
         # 2. books deleted in the app (server stayed up, book was there last run, now gone): keep a copy, do not restore
         if same_boot:
@@ -305,6 +317,7 @@ class Keeper:
                     "paragraph_index": p.get("paragraph_index") or 0, "scroll_percent": p.get("scroll_percent") or 0,
                     "client_id": "keeper", "client_ts": (p.get("updated_at") or 0) * 1000})
                 if res is None:
+                    failed_sends += 1  # refused outright (401, 5xx): the server keeps the older spot
                     continue
                 if took(res):
                     log(self.dir, f"sent newer reading spot for {nid}")
@@ -320,7 +333,7 @@ class Keeper:
             body.update({"user_id": self.uid, "sync_key": self.cfg["sync_key"], "client_updated_at": self.settings["updated_at"]})
             res = self.post_one("settings", "/api/settings", body)
             if res is None:
-                pass
+                failed_sends += 1
             elif took(res):
                 log(self.dir, "sent newer settings")
             else:
@@ -330,7 +343,7 @@ class Keeper:
                            "server_version": health.get("version")})
         self.save_meta()
         return {"books_on_server": len(server_books), "books_kept": len(self.local_books()), "restored": restored,
-                "refused": refused}
+                "refused": refused, "failed_copies": failed_copies, "failed_sends": failed_sends}
 
 
 def main():
@@ -347,8 +360,9 @@ def main():
         failed = False
         try:
             r = k.run_once()
-            # A pass where the server refused a book it lost is not "ok": say so, and make --once exit non-zero.
-            failed = bool(r.get("refused"))
+            # A pass where the server refused a book it lost, would not send a book's copy, or refused a newer reading
+            # spot or settings is not "ok": say so, and make --once exit non-zero.
+            failed = bool(r.get("refused") or r.get("failed_copies") or r.get("failed_sends"))
             log(a.data, f"{'warn' if failed else 'ok'} {r}")
         except (urllib.error.URLError, OSError, ValueError) as e:
             failed = True

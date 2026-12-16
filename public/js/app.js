@@ -2118,7 +2118,8 @@ const App = {
     window.addEventListener('online', async () => {
       this.updateOfflineBadges(false);
       if (!startupGracePeriod) {
-        this.showToast('Online: Synced with cloud');
+        // Nothing has been sent yet at this point; the queue flush says "Synced N reading position(s)" when it is.
+        this.showToast('Back online');
       }
       this.loadLibrary(false);
     });
@@ -2206,7 +2207,9 @@ const App = {
     // OFFLINE too: a server asleep at startup made init say OFFLINE although the phone had signal.
     if (label && ['NOT LINKED', 'SAVED COPY', 'OFFLINE'].includes(label.textContent)
         && window.SyncService && SyncService.updateStatus) {
-      SyncService.updateStatus('synced', 'SYNCED');
+      // Reading spots still waiting in the offline queue are not on the server yet: LOCAL ONLY until the queue goes.
+      const waiting = typeof SyncService.hasOwnQueuedSaves === 'function' && SyncService.hasOwnQueuedSaves();
+      SyncService.updateStatus(waiting ? 'offline' : 'synced', waiting ? 'LOCAL ONLY' : 'SYNCED');
     }
   },
 
@@ -2306,24 +2309,7 @@ const App = {
               const missingNovels = mirror.novels.filter(n => !serverNovelIds.has(n.id));
               if (missingNovels.length > 0) {
                 console.warn(`Auto-Shield: Server is missing ${missingNovels.length} novel(s) from device mirror. Restoring...`);
-                this.showToast(`Restoring ${missingNovels.length} novel(s) to cloud...`);
-                try {
-                  const restoreRes = await fetch('/api/restore', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      user_id: userId,
-                      backup_data: this.withFreshLocalProgress(mirror, userId)
-                    })
-                  });
-                  const restoreData = await restoreRes.json();
-                  if (restoreData.success) {
-                    this.showToast(`Auto-restored ${restoreData.novels_restored || 0} novel(s) from device!`);
-                    return this.loadLibrary(false);
-                  }
-                } catch (e) {
-                  console.warn('Auto-restore failed:', e);
-                }
+                if (await this.restoreMirrorToServer(mirror, userId, missingNovels.length)) return this.loadLibrary(false);
               }
             }
             return;
@@ -2347,24 +2333,7 @@ const App = {
 
           if (missingNovels.length > 0) {
             console.warn(`Auto-Shield: Server is missing ${missingNovels.length} novel(s) from device mirror. Restoring...`);
-            this.showToast(`Restoring ${missingNovels.length} novel(s) to cloud...`);
-            try {
-              const restoreRes = await fetch('/api/restore', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  user_id: userId,
-                  backup_data: this.withFreshLocalProgress(mirroredBackup, userId)
-                })
-              });
-              const restoreData = await restoreRes.json();
-              if (restoreData.success) {
-                this.showToast(`Auto-restored ${restoreData.novels_restored || 0} novel(s) from device!`);
-                return this.loadLibrary(false);
-              }
-            } catch (e) {
-              console.warn('Auto-restore failed:', e);
-            }
+            if (await this.restoreMirrorToServer(mirroredBackup, userId, missingNovels.length)) return this.loadLibrary(false);
           }
         }
       }
@@ -2416,6 +2385,43 @@ const App = {
     }
   },
 
+  // Send this device's copy of the books the server lost back to it. It used to show "Restoring N novel(s)..." and
+  // then nothing when the server refused or never answered (no timeout on the upload), leaving those books off the
+  // library with no word. Now a refusal is said once and not retried for 10 minutes (each try uploads the library).
+  // Resolves true when the server took it.
+  async restoreMirrorToServer(backup, userId, count) {
+    if (this._restoreRefusedUntil && Date.now() < this._restoreRefusedUntil) return false;
+    this.showToast(`Restoring ${count} novel(s) to cloud...`);
+    let why = 'unreachable';
+    try {
+      const send = typeof fetchWithTimeout === 'function' ? fetchWithTimeout : (u, o) => fetch(u, o);
+      const res = await send('/api/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_id: userId,
+          sync_key: Storage.getSyncKey() || '',
+          backup_data: this.withFreshLocalProgress(backup, userId)
+        })
+      }, 300000);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.success) {
+        this._restoreRefusedUntil = 0;
+        this.showToast(`Auto-restored ${data.novels_restored || 0} novel(s) from device!`);
+        return true;
+      }
+      why = res.status === 401 ? 'unlinked' : 'refused';
+      console.warn('Auto-restore refused: HTTP', res.status, data && data.error);
+    } catch (e) {
+      console.warn('Auto-restore failed:', e);
+    }
+    this._restoreRefusedUntil = Date.now() + 10 * 60 * 1000;
+    const reason = why === 'unlinked' ? ' (this device is not linked to your library right now)'
+      : why === 'refused' ? ' (the server would not take them)' : ' (the server did not answer)';
+    this.showToast(`Could not put ${count} book(s) back on the server${reason}. They are still saved on this device.`);
+    return false;
+  },
+
   async updateDeviceMirror() {
     try {
       const userId = SyncService.currentUserId;
@@ -2453,14 +2459,7 @@ const App = {
 
         if (localUserBooks.length > serverUserBooks.length) {
           console.warn('Local mirror has more user books than server. Preserving mirror and auto-syncing to server.');
-          await fetch('/api/restore', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              user_id: userId,
-              backup_data: this.withFreshLocalProgress(localBackup, userId)
-            })
-          });
+          await this.restoreMirrorToServer(localBackup, userId, localUserBooks.length - serverUserBooks.length);
           return;
         }
       }
@@ -2895,7 +2894,8 @@ const App = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           novel_id: novelId,
-          user_id: userId
+          user_id: userId,
+          sync_key: Storage.getSyncKey() || '' // proves the account while the server holds it unclaimed after a restart
         })
       });
 
@@ -2981,7 +2981,7 @@ const App = {
           const res = await fetch('/api/novels/clean-text', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ novel_id: id, user_id: uid })
+            body: JSON.stringify({ novel_id: id, user_id: uid, sync_key: Storage.getSyncKey() || '' })
           });
           const data = await res.json();
           if (data.success) {
@@ -3029,7 +3029,7 @@ const App = {
           const res = await fetch('/api/novels/rechapter', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ novel_id: id, user_id: uid })
+            body: JSON.stringify({ novel_id: id, user_id: uid, sync_key: Storage.getSyncKey() || '' })
           });
           const data = await res.json();
           if (!data.success) {

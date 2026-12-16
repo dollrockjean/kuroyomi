@@ -382,6 +382,19 @@ def account_id_for_sync_key(sync_key: str):
         conn.close()
     return row["id"] if row else None
 
+def key_derives_user_id(sync_key, user_id) -> bool:
+    """True when `user_id` is the account id this sync key makes (usr_ + first 12 hex of its SHA-256, as in
+    get_or_create_user). Proves ownership of an account the server lost or holds unclaimed, without any row."""
+    import hashlib
+    import hmac
+    if not sync_key or not isinstance(sync_key, str) or not user_id or not isinstance(user_id, str):
+        return False
+    key = sync_key.strip().upper()
+    if not key or key in ("OFFLINE", "DEFAULT_READER") or is_placeholder_key(key):
+        return False
+    derived = "usr_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return hmac.compare_digest(derived.encode("utf-8"), user_id.encode("utf-8"))
+
 def get_user_devices(user_id: str):
     conn = get_db()
     cur = conn.cursor()

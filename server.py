@@ -855,11 +855,17 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body)
         return True
 
-    def is_authorized(self, user_id, sync_key=None):
-        """True if the caller may act on `user_id`: it has no account yet, or the caller proves it owns it."""
+    def is_authorized(self, user_id, sync_key=None, strict=False):
+        """True if the caller may act on `user_id`: it has no account yet, or the caller proves it owns it.
+        strict: actions a stranger could abuse while a usr_ account is missing or unclaimed after a restart (pointing
+        its read-aloud at their own machine, deleting or rewriting its books, unlinking devices). Those stay closed
+        then except to the sync key the id is derived from; reads, saves and restores stay open so the owner's phones
+        and keeper can heal the account."""
         if not user_id or not isinstance(user_id, str):
             return False
         if not database.user_exists(user_id) or database.is_unclaimed(user_id):
+            if strict and user_id.startswith("usr_"):
+                return database.key_derives_user_id(sync_key, user_id)
             return True  # no account yet, or one made on the fly that no sync key has claimed: nothing to protect
         headers = getattr(self, "headers", None)
         token = (headers.get("X-Device-Token") if headers else "") or ""
@@ -883,6 +889,21 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
 
     def deny(self):
         self.send_json({"error": "This device is not linked to that account. Reload the app to re-link it, then try again."}, status=401)
+
+    def log_request(self, code="-", size="-"):
+        """The access log line without the query string: a sync key (the keeper's reads, older apps) or a device token
+        (device-session) can ride in one, and the host keeps this log."""
+        parts = str(getattr(self, "requestline", "") or "").split(" ")
+        if len(parts) >= 2:
+            parts[1] = parts[1].split("?", 1)[0]
+        code = getattr(code, "value", code)
+        self.log_message('"%s" %s %s', " ".join(parts), str(code), str(size))
+
+    def query_sync_key(self, query):
+        """The sync key a GET proves itself with: the X-Sync-Key header (the keeper), else ?sync_key= (older callers)."""
+        headers = getattr(self, "headers", None)
+        given = (headers.get("X-Sync-Key") if headers else "") or ""
+        return given.strip() or query.get("sync_key", [""])[0] or None
 
     def handle_one_request(self):
         try:
@@ -931,14 +952,14 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
         if path.startswith("/api/") or path in ("/health", "/ping"):
             database.track_connections()
             try:
-                if path in ("/api/backup", "/api/devices", "/api/sync/state") and not self.is_authorized(query.get("user_id", [""])[0], query.get("sync_key", [""])[0] or None):
+                if path in ("/api/backup", "/api/devices", "/api/sync/state") and not self.is_authorized(query.get("user_id", [""])[0], self.query_sync_key(query)):
                     self.deny()
                     return
                 if self.is_personal_read(path) and not self.reads_open():
                     # One person's library list, book detail, last spot and settings need that account's device
                     # token or sync key. Chapter text stays reachable by its random chapter id.
                     uid = query.get("user_id", [""])[0]
-                    if uid and uid not in OPEN_USER_IDS and not self.is_authorized(uid, query.get("sync_key", [""])[0] or None):
+                    if uid and uid not in OPEN_USER_IDS and not self.is_authorized(uid, self.query_sync_key(query)):
                         self.deny()
                         return
                 if path == "/api/tts/speak" and self.rate_limited("tts"):
@@ -1474,7 +1495,10 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"boot_id": BOOT_ID, "version": APP_VERSION, "exists": False, "novels": [], "progress": [], "settings": {}})
                 return
             state = database.sync_state(user_id)
-            self.send_json({"boot_id": BOOT_ID, "version": APP_VERSION, "exists": True, **state})
+            # unclaimed: the row was made on the fly after a restart and no sync key has claimed it yet. The keeper and
+            # the app link again when they see it, which claims it and closes the window where it is open to anyone.
+            self.send_json({"boot_id": BOOT_ID, "version": APP_VERSION, "exists": True,
+                            "unclaimed": database.is_unclaimed(user_id), **state})
             return
 
         conn.close()
@@ -1539,7 +1563,8 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             if path == "/api/tts/log" and self.rate_limited("engine"):
                 return
             if path in ("/api/restore", "/api/tts/log", "/api/devices/unlink", "/api/novels/cover", "/api/novels/clean-text", "/api/novels/rechapter") or path.startswith("/api/novels/delete"):
-                if not self.is_authorized(body.get("user_id"), body.get("sync_key")):
+                strict = path not in ("/api/restore", "/api/tts/log")
+                if not self.is_authorized(body.get("user_id"), body.get("sync_key"), strict=strict):
                     self.deny()
                     return
             if path in ("/api/progress", "/api/settings") and not self.progress_writes_open():
@@ -1575,7 +1600,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             given = (self.headers.get("X-Kokoro-Key") or "").strip()
             has_server_key = bool(KOKORO_KEY) and hmac.compare_digest(
                 given.encode("utf-8"), KOKORO_KEY.encode("utf-8"))
-            if not has_server_key and not self.is_authorized(user_id, body.get("sync_key")):
+            if not has_server_key and not self.is_authorized(user_id, body.get("sync_key"), strict=True):
                 # 401 when a key was offered and did not match, 403 when none was offered at all:
                 # the PC's log then says which of the two went wrong.
                 if given or KOKORO_KEY:

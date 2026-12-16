@@ -38,12 +38,26 @@ const SyncService = {
     let reload = null;
     if (stale && window.App && typeof App.loadLibrary === 'function') {
       reload = Promise.resolve(App.loadLibrary(false)).catch(e => console.warn('Library reload after reconnect failed:', e));
+    } else if (this.hasOwnQueuedSaves()) {
+      // Reading spots saved offline are still only on this device: keep saying so until the flush below sends them
+      // (it says SYNCED then). ONLINE here hid the pill while they were still waiting.
+      this.updateStatus('offline', 'LOCAL ONLY');
     } else {
       this.updateStatus('synced', 'ONLINE');
     }
-    this.flushOfflineQueue();
+    Promise.resolve(this.flushOfflineQueue()).catch(e => console.warn('Sending saved reading spots after reconnect failed:', e));
     this.resendPendingSettings();
     return reload;
+  },
+
+  // True when the offline queue holds a reading spot of this account (not one left over from another account).
+  hasOwnQueuedSaves() {
+    try {
+      const uid = this.currentUserId || Storage.getUserId();
+      return (Storage.getOfflineProgressQueue() || []).some(r => r && (!r.user_id || r.user_id === uid));
+    } catch (e) {
+      return false;
+    }
   },
 
   async init() {
@@ -290,7 +304,8 @@ const SyncService = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           user_id: this.currentUserId,
-          device_token: deviceToken
+          device_token: deviceToken,
+          sync_key: Storage.getSyncKey() || '' // proves the account while the server holds it unclaimed after a restart
         })
       });
       return true;
@@ -459,10 +474,14 @@ const SyncService = {
           return;
         }
         if (data && data.success) {
-          // applied:false = refused as stale: it was not saved, so do not say SAVED
-          this.updateStatus('synced', data.applied === false ? 'ONLINE' : 'SAVED');
-          // Anything parked while the connection was bad can go now (the server drops it if it is stale)
-          if (Storage.getOfflineProgressQueue().length > 0) this.flushOfflineQueue();
+          // Anything parked while the connection was bad can go now (the server drops it if it is stale). That flush
+          // sets the badge when it ends, so SAVED is not shown over saves still waiting (it hid the pill).
+          if (Storage.getOfflineProgressQueue().length > 0) {
+            Promise.resolve(this.flushOfflineQueue()).catch(e => console.warn('Sending waiting reading spots failed:', e));
+          } else {
+            // applied:false = refused as stale: it was not saved, so do not say SAVED
+            this.updateStatus('synced', data.applied === false ? 'ONLINE' : 'SAVED');
+          }
           // applied:false = the server refused this save as stale and returned the winner's time: leave local alone
           if (data.updated_at && data.applied !== false) {
             // A response for an older save must not roll back local progress the reader has since moved past
@@ -547,8 +566,10 @@ const SyncService = {
     let syncedCount = 0;
     const failed = [];
     let relinkTried = false, relinked = false, retried401 = false;
+    let activeUid = 'guest';
     try {
-      const activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
+      // Inside the try: a throw here must still reset _flushingQueue (finally), or every later flush stops.
+      activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
       for (const record of queue) {
         try {
           const uid = record.user_id || activeUid;
@@ -643,8 +664,19 @@ const SyncService = {
       Storage.clearOfflineProgressQueue();
     }
 
-    if (syncedCount > 0) {
+    // The badge says what is still waiting: a reading spot of his that did not go out keeps LOCAL ONLY up. It used to
+    // say SYNCED as soon as one save went out (pill hidden with others still queued), and a flush that sent nothing
+    // left whatever ONLINE or SAVED was there before.
+    const mineWaiting = [...keep.values()].some(r => !r.user_id || r.user_id === activeUid);
+    const labelEl = typeof document !== 'undefined' && document.getElementById ? document.getElementById('syncStatusText') : null;
+    const shown = labelEl ? labelEl.textContent : '';
+    if (mineWaiting) {
+      // NOT LINKED and SAVED COPY say more (the library on screen is not the live one): leave them up.
+      if (!['NOT LINKED', 'SAVED COPY'].includes(shown)) this.updateStatus('offline', 'LOCAL ONLY');
+    } else if (syncedCount > 0 || shown === 'LOCAL ONLY') {
       this.updateStatus('synced', 'SYNCED');
+    }
+    if (syncedCount > 0) {
       if (window.App && typeof window.App.showToast === 'function') {
         window.App.showToast(`Online: Synced ${syncedCount} reading position(s)`);
       }
@@ -780,6 +812,11 @@ const SyncService = {
     } catch (e) {
       console.warn('Reconcile could not reach the server:', e);
       return { pushed: 0, pulled: 0, error: 'unreachable' };
+    }
+    // The server made this account on the fly after a restart and no sync key has claimed it: it answers anyone who
+    // knows the id until then. Linking with the stored sync key claims it (at most once a minute).
+    if (state && state.unclaimed) {
+      Promise.resolve(this.relinkDevice()).catch(e => console.warn('Claiming the account again failed:', e));
     }
     this.lastState = state;
     const serverProg = new Map((state.progress || []).map(p => [p.novel_id, p]));
