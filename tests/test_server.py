@@ -15,7 +15,16 @@ import epub_parser
 sys.path.append('/Users/rdoll/.gemini/antigravity/brain/c58f8699-3179-46c5-bf49-351707dccd79/scratch')
 from test_epub import create_sample_epub
 
-TEST_PORT = 8912
+def _free_port():
+    # Not a fixed port: the server sets SO_REUSEADDR, so on Windows a second test run on this PC (another worktree)
+    # binding the same fixed port shared it and answered these requests from its own database (12-15: 500s).
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+TEST_PORT = _free_port()
 BASE_URL = f"http://127.0.0.1:{TEST_PORT}"
 
 class NovelReaderIntegrationTests(unittest.TestCase):

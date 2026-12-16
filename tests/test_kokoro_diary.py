@@ -171,9 +171,12 @@ class AnnounceAliasTests(unittest.TestCase):
         h = handler_for("/api/tts/engine", "POST", body)
         h.do_POST()
         self.assertTrue(answer_of(h).get("registered"))
-        # The id the PC used, and the one the app would ask under, both find the voice.
-        self.assertEqual(server.kokoro_get(self.stale)["url"], TUNNEL)
+        # The id the app asks under (the one its sync key owns) finds the voice.
         self.assertEqual(server.kokoro_get(self.real)["url"], TUNNEL)
+        # The stale config id is an account the server does not have and the key does not make: holding the key
+        # proves the real account, not that one, so nobody may hang a voice on it (12-15 review: an id the server
+        # lost was open to anyone who named it).
+        self.assertIsNone(server.kokoro_get(self.stale))
 
     def test_an_unknown_sync_key_adds_no_second_account(self):
         body = json.dumps({"user_id": self.stale, "sync_key": "READER-NOT-A-KEY", "url": TUNNEL,
@@ -181,7 +184,9 @@ class AnnounceAliasTests(unittest.TestCase):
         h = handler_for("/api/tts/engine", "POST", body)
         h.do_POST()
         self.assertIsNone(database.account_id_for_sync_key("READER-NOT-A-KEY"))
-        self.assertEqual(server.kokoro_get(self.stale)["url"], TUNNEL)
+        # A key the server does not know proves no account, and the id is not the one that key makes: refused.
+        self.assertFalse(answer_of(h).get("registered"))
+        self.assertIsNone(server.kokoro_get(self.stale))
 
 
 if __name__ == "__main__":

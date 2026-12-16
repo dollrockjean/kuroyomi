@@ -1600,7 +1600,16 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             given = (self.headers.get("X-Kokoro-Key") or "").strip()
             has_server_key = bool(KOKORO_KEY) and hmac.compare_digest(
                 given.encode("utf-8"), KOKORO_KEY.encode("utf-8"))
-            if not has_server_key and not self.is_authorized(user_id, body.get("sync_key"), strict=True):
+            sync_key = body.get("sync_key")
+            # The app asks for the voice under the account id the server gave it, which is derived
+            # from the sync key. The PC announces under the id written in its own config file. Those
+            # are the same today and would be a silent, unfindable outage if they ever drifted, so
+            # the voice also goes under the account the sync key owns (2026-11-25). Holding that key
+            # proves that account; the config id itself is only used when the caller proves it too
+            # (strict: an id the server lost or holds unclaimed is not open to anyone who names it).
+            also = database.account_id_for_sync_key(sync_key)
+            for_id = has_server_key or self.is_authorized(user_id, sync_key, strict=True)
+            if not for_id and not also:
                 # 401 when a key was offered and did not match, 403 when none was offered at all:
                 # the PC's log then says which of the two went wrong.
                 if given or KOKORO_KEY:
@@ -1610,7 +1619,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 return
             url = (body.get("url") or "").strip()
             if not url:
-                kokoro_set(user_id, None)
+                kokoro_set(user_id if for_id else also, None)
                 self.send_json({"ok": True, "registered": False})
                 return
             if not url.startswith("https://") or len(url) > 300:
@@ -1630,15 +1639,11 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 "version": str(body.get("version") or "")[:40],
                 "realtime_factor": body.get("realtime_factor"),
             }
-            kokoro_set(user_id, dict(info))
-            # The app asks for the voice under the account id the server gave it, which is derived
-            # from the sync key. The PC announces under the id written in its own config file. Those
-            # are the same today and would be a silent, unfindable outage if they ever drifted, so
-            # register the voice under both (2026-11-25).
-            also = database.account_id_for_sync_key(body.get("sync_key"))
+            if for_id:
+                kokoro_set(user_id, dict(info))
             if also and also != user_id:
                 kokoro_set(also, dict(info))
-            kokoro_note(user_id, "PC checked in", device=info["device"], also=also)
+            kokoro_note(user_id if for_id else also, "PC checked in", device=info["device"], also=also)
             self.send_json({"ok": True, "registered": True,
                             "stale_after_seconds": KOKORO_STALE_SECONDS})
             return

@@ -103,10 +103,16 @@ class UnclaimedAccountStrictActionsTests(_Live):
         status, _ = self.call("/api/tts/engine", dict(self.ENGINE, user_id=uid))
         self.assertIn(status, (401, 403), "anyone who knew the id registered a voice for an unclaimed account")
         self.assertFalse((server.kokoro_get(uid) or {}).get("url"), "the stranger's machine was stored as this account's voice")
-        # someone else's real key is no proof either
+        # a key nobody holds is no proof either
         _, other_key = self.fresh()
         status, _ = self.call("/api/tts/engine", dict(self.ENGINE, user_id=uid, sync_key=other_key))
         self.assertIn(status, (401, 403))
+        # nor is the stranger's own real key: it puts the voice on the stranger's account only, never on this one
+        stranger_uid, stranger_key, _ = self.claimed()
+        status, _ = self.call("/api/tts/engine", dict(self.ENGINE, user_id=uid, sync_key=stranger_key))
+        self.assertEqual(status, 200)
+        self.assertFalse((server.kokoro_get(uid) or {}).get("url"), "a stranger's key hung their machine on this account")
+        self.assertEqual((server.kokoro_get(stranger_uid) or {}).get("url"), self.ENGINE["url"])
         # the owner's PC (its key derives the id) still checks in
         status, res = self.call("/api/tts/engine", dict(self.ENGINE, user_id=uid, sync_key=key,
                                                         url="https://his-pc.example/voice"))
