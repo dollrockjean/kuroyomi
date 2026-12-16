@@ -552,6 +552,9 @@ const SyncService = {
       for (const record of queue) {
         try {
           const uid = record.user_id || activeUid;
+          // Past 45 days (the server's own limit for a save's time) even outages and missing books count strikes,
+          // so nothing waits in the queue forever.
+          const expired = record.queued_at && (Date.now() - record.queued_at) > 45 * 24 * 3600 * 1000;
           const send = () => fetchWithTimeout('/api/progress', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -589,7 +592,10 @@ const SyncService = {
           }
           const data = await res.json().catch(() => null);
           if (data && data.missing) {
-            failed.push(record); // the server does not have this book yet: keep, no strike
+            // The server does not have this book yet (a restart lost it until the keeper or the phone puts it back):
+            // keep, no strike, unless it has waited 45 days (the book was deleted, it is not coming back).
+            if (expired) this.strikeQueued(record, failed, res.status);
+            else failed.push(record);
             continue;
           }
           if (!(data && data.success)) {
@@ -598,8 +604,6 @@ const SyncService = {
             // or an HTML page: that is an outage, so the save is kept with no strike, however old it is. (An age rule
             // here used to drop a spot saved during 3+ days offline if the phone reconnected while the server woke up.)
             const refusal = data !== null && (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429));
-            // Past 45 days (the server's own limit for a save's time) even outages count, so nothing waits forever.
-            const expired = record.queued_at && (Date.now() - record.queued_at) > 45 * 24 * 3600 * 1000;
             if (refusal || expired) this.strikeQueued(record, failed, res.status);
             else failed.push(record);
             continue;
@@ -632,12 +636,14 @@ const SyncService = {
 
     // Only drop what actually reached the server; the rest waits for the next attempt. Saves queued while this
     // flush was running are kept too, newest per novel winning.
-    const handled = new Set(queue.map(r => `${r.novel_id}:${r.queued_at}`));
-    const arrivedMeanwhile = Storage.getOfflineProgressQueue().filter(r => !handled.has(`${r.novel_id}:${r.queued_at}`));
+    // Keyed by account and book: two accounts on this device (guest and his own) each keep their save for a book.
+    const slot = r => `${r.user_id || ''}:${r.novel_id}`;
+    const handled = new Set(queue.map(r => `${slot(r)}:${r.queued_at}`));
+    const arrivedMeanwhile = Storage.getOfflineProgressQueue().filter(r => !handled.has(`${slot(r)}:${r.queued_at}`));
     const keep = new Map();
     for (const r of [...failed, ...arrivedMeanwhile]) {
-      const prev = keep.get(r.novel_id);
-      if (!prev || (r.client_ts || 0) >= (prev.client_ts || 0)) keep.set(r.novel_id, r);
+      const prev = keep.get(slot(r));
+      if (!prev || (r.client_ts || 0) >= (prev.client_ts || 0)) keep.set(slot(r), r);
     }
     if (keep.size > 0) {
       Storage.setOfflineProgressQueue([...keep.values()]);
@@ -698,8 +704,12 @@ const SyncService = {
           }
         }
         if (!res.ok) {
-          this._settingsPending = true;
-          console.warn('Settings save not accepted (HTTP ' + res.status + '); kept on this device and sent again later.');
+          // A real refusal (a 4xx other than 408/429: a value the server cannot read) would only be refused again:
+          // keep it on this device but do not re-send it on every reconnect. Outages (5xx, 408, 429) are re-sent.
+          const refused = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+          if (!refused) this._settingsPending = true;
+          console.warn('Settings save not accepted (HTTP ' + res.status + '); kept on this device'
+            + (refused ? ' (refused by the server, not re-sent until the next change).' : ' and sent again later.'));
           return;
         }
         this._settingsPending = false;
@@ -817,12 +827,13 @@ const SyncService = {
               console.warn('Reconcile push not accepted for', n.id, 'HTTP', r.status);
               continue;
             }
-            pushed++;
+            const refused = data.applied === false;
+            if (!refused) pushed++; // a push the server refused is not counted as done
             const serverTs = data && data.updated_at ? Math.round(data.updated_at * 1000) : 0;
             // Only touch local state if the reader has not saved something newer while this was in flight
             const nowLocal = Storage.getLocalProgress(n.id, uid);
             if (serverTs && (!nowLocal || (nowLocal.savedAt || 0) === localTs)) {
-              if (data.applied === false) {
+              if (refused) {
                 // Refused: the server holds a spot it prefers. Take it (when the state we read still matches it)
                 // and its server-time stamp, so this book is not pushed again at every library open.
                 if (remote && Math.abs(serverTs - remoteTs) <= 1500) {
@@ -832,7 +843,12 @@ const SyncService = {
                     paragraphIndex: remote.paragraph_index || 0, scrollPercent: remote.scroll_percent || 0,
                     savedAt: serverTs
                   }, uid);
-                  pulled++; pushed--;
+                  pulled++;
+                } else {
+                  // Another device saved after the state was read, so we do not know its spot here. Re-stamp ours
+                  // just older than the winner: the next reconcile pulls the newer spot instead of pushing ours again.
+                  this.demoteRefusedLocal({ novel_id: n.id, chapter_id: local.chapterId, paragraph_index: local.paragraphIndex || 0 },
+                    uid, data.updated_at);
                 }
               } else {
                 Storage.saveLocalProgress(n.id, { ...(local || {}), savedAt: serverTs }, uid);

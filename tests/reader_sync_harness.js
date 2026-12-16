@@ -400,13 +400,15 @@ const scenarios = {
     ctx.console = { log() {}, warn: (...a) => warns.push(a.map(String).join(' ')), error() {} };
     ctx.fetch = async () => {
       if (mode === 'network') throw new TypeError('Failed to fetch');
-      if (mode === 'missing') return { ok: false, status: 404, json: async () => ({ missing: true }) };
+      if (mode.startsWith('missing')) return { ok: false, status: 404, json: async () => ({ missing: true }) };
       // 'error': a real refusal (4xx with a body). A 5xx is an outage and never strikes, however old the save.
       return { ok: false, status: 400, json: async () => ({ error: 'nope' }) };
     };
     const S = ctx.Storage;
     const Sync = ctx.SyncService;
-    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1, queued_at: 1 }]);
+    // queued now, or 46 days ago for '-ancient' modes (past the 45-day cap)
+    const queuedAt = mode.endsWith('-ancient') ? Date.now() - 46 * 24 * 3600 * 1000 : Date.now();
+    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1, queued_at: queuedAt }]);
     const left = [];
     const tries = [];
     for (let i = 0; i < 10; i++) {
@@ -1118,6 +1120,81 @@ const scenarios = {
     const c = await ctx.window.fetch('/api/novels?user_id=u1');
     out.statusC = c.status; out.registersAfterThird = registers; out.getsTotal = getCount();
     return out;
+  },
+
+  // Next round (cold review): the queue write on a phone whose storage is full of cached covers.
+  async 'r5-queue-quota'() {
+    const ctx = makeContext([['storage.js', 'Storage']]);
+    const S = ctx.Storage;
+    const ls = ctx.localStorage;
+    ls.setItem(S.COVER_PREFIX + 'book1', 'x'.repeat(100));
+    const realSet = ls.setItem.bind(ls);
+    const hasCover = () => { for (let i = 0; i < ls.length; i++) { if (String(ls.key(i)).startsWith(S.COVER_PREFIX)) return true; } return false; };
+    ls.setItem = (k, v) => {
+      if (k === S.OFFLINE_QUEUE_KEY && hasCover()) { const e = new Error('quota'); e.name = 'QuotaExceededError'; throw e; }
+      return realSet(k, v);
+    };
+    const ok = S.queueOfflineProgress({ user_id: 'u1', novel_id: 'n', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 5 });
+    return { ok, queued: S.getOfflineProgressQueue().length, coverLeft: hasCover() };
+  },
+
+  // Next round (cold review): a reconcile push refused because another device saved after the state was read.
+  async 'r5-reconcile-refused'() {
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setUserId('u1');
+    Sync.currentUserId = 'u1';
+    const localTs = 1_700_000_100_000;
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'c-local', paragraphIndex: 4, scrollPercent: 10, savedAt: localTs }, 'u1');
+    let pushes = 0;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/sync/state')) {
+        return jsonRes({ novels: [{ id: 'n' }], progress: [{ novel_id: 'n', chapter_id: 'c-old', updated_at: 1_700_000_000 }] });
+      }
+      if (u.includes('/api/progress')) { pushes++; return jsonRes({ success: true, applied: false, updated_at: 1_700_000_200 }); }
+      return jsonRes({});
+    };
+    const res = await Sync.reconcileProgress([{ id: 'n' }]);
+    const after = S.getLocalProgress('n', 'u1');
+    return { pushed: res.pushed, pulled: res.pulled, pushes, savedAt: after && after.savedAt, chapter: after && after.chapterId };
+  },
+
+  // Next round: what a settings answer leaves pending. mode: 400 | 503 | 429
+  async 'r5-settings-answer'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const Sync = ctx.SyncService;
+    ctx.Storage.setUserId('u1');
+    Sync.currentUserId = 'u1';
+    ctx.App = { adoptServerSettings() {}, showToast() {} };
+    let posts = 0;
+    ctx.fetch = async (url) => {
+      if (String(url).includes('/api/settings')) { posts++; return { ok: false, status: Number(mode), json: async () => ({ error: 'font_size must be a number' }) }; }
+      return jsonRes({});
+    };
+    await Sync.syncSettings({ font_size: 'big' });
+    await tick(900);
+    return { posts, pending: !!Sync._settingsPending, kept: (ctx.Storage.getLocalSettings() || {}).font_size };
+  },
+
+  // Next round: two accounts on one device (guest and his own) each waiting to save the same book.
+  async 'r5-two-accounts'() {
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    const rec = (user_id, ts) => ({ user_id, novel_id: 'n', volume_id: 'v', chapter_id: 'c' + ts, paragraph_index: 1, scroll_percent: 5, client_ts: ts });
+    S.queueOfflineProgress(rec('u1', 2));
+    S.queueOfflineProgress(rec('guest', 1));
+    const queuedBoth = S.getOfflineProgressQueue().map(r => r.user_id).sort();
+    S.queueOfflineProgress(rec('u1', 3)); // his own newer save still replaces his older one
+    const afterNewer = S.getOfflineProgressQueue().map(r => r.user_id + ':' + r.client_ts).sort();
+    ctx.fetch = async () => ({ ok: false, status: 503, json: async () => { throw new SyntaxError('html'); } });
+    await Sync.flushOfflineQueue();
+    const afterOutage = S.getOfflineProgressQueue().map(r => r.user_id + ':' + r.client_ts).sort();
+    return { queuedBoth, afterNewer, afterOutage };
   },
 
   // Settings and relink. mode: fail-relink | resend-after-relink | none-pending | online-event

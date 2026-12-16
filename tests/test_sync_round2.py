@@ -126,5 +126,45 @@ class FetchWrapperTests(unittest.TestCase):
         self.assertEqual(res["tokens"], [None])
 
 
+@unittest.skipIf(NODE is None, "node is not installed on this machine")
+class NextRoundQueueAndSettingsTests(unittest.TestCase):
+    """Raised by the last cold reviews and fixed in the next round."""
+
+    def test_two_accounts_on_one_device_each_keep_their_save_for_a_book(self):
+        res = run("r5-two-accounts")
+        self.assertEqual(res["queuedBoth"], ["guest", "u1"], "a guest save replaced his own account's save")
+        self.assertEqual(res["afterNewer"], ["guest:1", "u1:3"])
+        self.assertEqual(res["afterOutage"], ["guest:1", "u1:3"], "a flush merged the two accounts' saves")
+
+    def test_a_save_for_a_lost_book_is_kept_but_not_forever(self):
+        res = run("queue-strikes", "missing-ancient")
+        self.assertEqual(res["tries"][:7], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(res["left"][7:], [0, 0, 0], "a save for a book gone 45+ days was kept forever")
+
+    def test_a_refused_settings_save_is_not_re_sent_on_every_reconnect(self):
+        res = run("r5-settings-answer", "400")
+        self.assertFalse(res["pending"], "a settings value the server refuses was queued to be re-sent")
+        self.assertEqual(res["kept"], "big", "the change was dropped from this device")
+
+    def test_a_full_phone_storage_frees_covers_and_keeps_the_waiting_spot(self):
+        res = run("r5-queue-quota")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["queued"], 1, "the waiting reading spot was lost because storage was full")
+        self.assertFalse(res["coverLeft"])
+
+    def test_a_refused_reconcile_push_is_not_counted_and_the_newer_spot_wins_next_time(self):
+        res = run("r5-reconcile-refused")
+        self.assertEqual(res["pushes"], 1)
+        self.assertEqual(res["pushed"], 0, "a push the server refused was counted as done")
+        self.assertLessEqual(res["savedAt"], 1_700_000_200 * 1000 - 2000,
+                             "the refused spot kept its stamp and would be pushed again at every library open")
+        self.assertEqual(res["chapter"], "c-local")
+
+    def test_an_outage_still_keeps_the_settings_pending(self):
+        for status in ("503", "429"):
+            with self.subTest(status=status):
+                self.assertTrue(run("r5-settings-answer", status)["pending"])
+
+
 if __name__ == "__main__":
     unittest.main()

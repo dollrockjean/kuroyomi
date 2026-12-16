@@ -231,17 +231,23 @@ const Storage = {
   queueOfflineProgress(record) {
     try {
       const q = this.getOfflineProgressQueue();
-      const existingIdx = q.findIndex(item => item.novel_id === record.novel_id);
+      // One waiting save per book per account: a guest save must not replace his own account's save for the book.
+      const existingIdx = q.findIndex(item => item.novel_id === record.novel_id && (item.user_id || '') === (record.user_id || ''));
       if (existingIdx >= 0) {
         // An older failed save must not replace a newer queued one
-        if ((q[existingIdx].client_ts || 0) > (record.client_ts || 0)) return;
+        if ((q[existingIdx].client_ts || 0) > (record.client_ts || 0)) return true;
         q[existingIdx] = { ...record, queued_at: Date.now() };
       } else {
         q.push({ ...record, queued_at: Date.now() });
       }
-      localStorage.setItem(this.OFFLINE_QUEUE_KEY, JSON.stringify(q));
+      // Through _safeSetItem: a phone whose storage is full of cached covers frees them and tries again, instead of
+      // losing the waiting reading spot.
+      const ok = this._safeSetItem(this.OFFLINE_QUEUE_KEY, JSON.stringify(q));
+      if (!ok) console.warn('Could not keep the reading spot in the offline queue: this device storage is full.');
+      return ok;
     } catch (e) {
       console.warn('Queue offline progress error:', e);
+      return false;
     }
   },
 
@@ -257,9 +263,12 @@ const Storage = {
 
   setOfflineProgressQueue(queue) {
     try {
-      localStorage.setItem(this.OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+      const ok = this._safeSetItem(this.OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+      if (!ok) console.warn('Could not store offline progress queue: this device storage is full.');
+      return ok;
     } catch (e) {
       console.warn('Could not store offline progress queue:', e);
+      return false;
     }
   },
 
