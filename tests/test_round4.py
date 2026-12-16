@@ -1,9 +1,10 @@
 """Round 4 (12-15 night): a server restart wipes the database. The first read or save from a phone that still has the
 app open used to create the account on the fly with a random sync key nobody holds, and with the read and write gates
 that locked the owner's phones and the PC keeper out (401 on every call, no books restored). Such accounts are now
-"unclaimed": open like a missing account until the first caller with the real sync key claims them.
+"unclaimed": open like a missing account until the sync key their id was derived from claims them.
 Also the keeper: a 401 on the state read relinks and retries, one bad book copy no longer ends the pass, and a
 restore the server refuses is counted, logged as a warning and not re-sent for an hour."""
+import hashlib
 import io
 import json
 import os
@@ -23,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import byob_keeper  # noqa: E402
 
 
-class ServerResetLockoutTests(unittest.TestCase):
+class _LiveServer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
@@ -65,8 +66,12 @@ class ServerResetLockoutTests(unittest.TestCase):
 
     @staticmethod
     def fresh():
-        return "usr_" + uuid.uuid4().hex[:12], "READER-" + uuid.uuid4().hex[:12].upper()
+        """A sync key and the account id the server derives from it (usr_ + sha256(key)[:12], as register-device does)."""
+        key = "READER-" + uuid.uuid4().hex[:12].upper()
+        return "usr_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12], key
 
+
+class ServerResetLockoutTests(_LiveServer):
     def test_phone_first_after_a_reset_does_not_lock_out_the_keeper_or_the_phone(self):
         uid, key = self.fresh()
         stale = "dev_" + uuid.uuid4().hex  # the phone's token, lost with the wiped database
@@ -109,8 +114,87 @@ class ServerResetLockoutTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotEqual(res["user_id"], owner, "someone else's key took over a real account")
         self.assertTrue(database.sync_key_matches(owner, key))
-        self.assertFalse(database.claim_account(owner, other_key))
         self.assertEqual(self.call("/api/sync/state", user_id=owner, sync_key=other_key)[0], 401)
+
+
+class UnclaimedTakeoverTests(_LiveServer):
+    """Final-hour cold review: in round 4 anyone who knew an unclaimed account's id could claim it with their own key
+    (register-device with user_id) and lock the owner out. Only the key the id was derived from may claim it now."""
+
+    def unclaimed(self):
+        uid, key = self.fresh()
+        self.assertEqual(self.call("/api/novels", token="dev_" + uuid.uuid4().hex, user_id=uid)[0], 200)
+        self.assertTrue(database.is_unclaimed(uid))
+        return uid, key
+
+    def test_someone_elses_key_cannot_claim_an_unclaimed_account_by_its_id(self):
+        uid, key = self.unclaimed()
+        _, stranger_key = self.fresh()
+        status, res = self.call("/api/auth/register-device", {"sync_key": stranger_key, "user_id": uid,
+                                                              "device_token": "dev_" + uuid.uuid4().hex})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(res["user_id"], uid, "a stranger's key claimed the account by naming its id")
+        self.assertTrue(database.is_unclaimed(uid))
+        # the owner still gets it back
+        status, res = self.call("/api/auth/register-device", {"sync_key": key, "user_id": uid,
+                                                              "device_token": "dev_" + uuid.uuid4().hex})
+        self.assertEqual(res["user_id"], uid)
+        self.assertTrue(database.sync_key_matches(uid, key))
+
+    def test_a_restore_with_someone_elses_key_does_not_claim_it(self):
+        uid, key = self.unclaimed()
+        _, stranger_key = self.fresh()
+        status, res = self.call("/api/restore", {"user_id": uid, "sync_key": stranger_key,
+                                                 "backup_data": {"novels": [], "volumes": [], "chapters": [], "progress": []}})
+        self.assertEqual(status, 200, res)
+        self.assertTrue(database.is_unclaimed(uid), "a stranger's restore claimed the account")
+        self.assertNotEqual(database.account_id_for_sync_key(stranger_key), uid)
+
+    # Gemini cold read (final hour): the placeholder key leaked through /api/backup, and register-device with it bound
+    # a stranger's device to the account, which then survived the owner's claim.
+    def placeholder(self, uid):
+        conn = database.get_db()
+        try:
+            return conn.execute("SELECT sync_key FROM users WHERE id = ?", (uid,)).fetchone()["sync_key"]
+        finally:
+            conn.close()
+
+    def test_the_backup_download_never_hands_out_the_placeholder_key(self):
+        uid, _ = self.unclaimed()
+        status, res = self.call("/api/backup", user_id=uid)
+        self.assertEqual(status, 200)
+        self.assertFalse(str(res.get("sync_key") or "").startswith("UNCLAIMED-"), "placeholder key leaked")
+
+    def test_the_placeholder_key_does_not_link_a_device(self):
+        uid, _ = self.unclaimed()
+        token = "dev_" + uuid.uuid4().hex
+        status, res = self.call("/api/auth/register-device", {"sync_key": self.placeholder(uid), "device_token": token})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(res["user_id"], uid, "the placeholder key linked a stranger's device to the account")
+        self.assertFalse(database.device_belongs_to_user(token, uid))
+        self.assertFalse(database.sync_key_matches(uid, self.placeholder(uid)))
+
+    def test_devices_linked_before_the_claim_are_dropped_when_the_owner_claims(self):
+        for via in ("relink", "restore"):
+            with self.subTest(via=via):
+                uid, key = self.unclaimed()
+                database.register_device(uid, "dev_early_" + via, "Early", "test")
+                if via == "relink":
+                    self.call("/api/auth/register-device", {"sync_key": key, "user_id": uid,
+                                                            "device_token": "dev_" + uuid.uuid4().hex})
+                else:
+                    self.call("/api/restore", {"user_id": uid, "sync_key": key,
+                                               "backup_data": {"novels": [], "volumes": [], "chapters": [], "progress": []}})
+                self.assertTrue(database.sync_key_matches(uid, key))
+                self.assertFalse(database.device_belongs_to_user("dev_early_" + via, uid),
+                                 "a device linked while the account was unclaimed kept access after the claim")
+
+    def test_shared_ids_still_get_the_key_account(self):
+        uid, key = self.fresh()
+        status, res = self.call("/api/auth/register-device", {"sync_key": key, "user_id": "universal_device_mirror",
+                                                              "device_token": "dev_" + uuid.uuid4().hex})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["user_id"], uid)
 
 
 def http_error(code, body=b'{"error": "nope"}'):

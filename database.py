@@ -192,6 +192,8 @@ def get_or_create_user(sync_key: str, display_name: str = None, requested_user_i
     conn = get_db()
     cur = conn.cursor()
     sync_key = (sync_key or "").strip().upper()
+    if is_placeholder_key(sync_key):
+        sync_key = ""  # a placeholder key proves nothing: it is not a key anybody was given
     now = time.time()
 
     # 1. If sync_key is provided and already exists in users table, return its user_id
@@ -204,13 +206,9 @@ def get_or_create_user(sync_key: str, display_name: str = None, requested_user_i
             conn.close()
             return row["id"]
 
-    # 1b. The device asks for an account that was made on the fly (server restart) and never claimed: claim it with
-    # this key, so the phone keeps its user id instead of being moved to a new one.
-    if sync_key and requested_user_id and claim_account(requested_user_id, sync_key):
-        conn.close()
-        return requested_user_id
-
-    # 2. Derive deterministic user_id from sync_key if available
+    # 2. Derive deterministic user_id from sync_key if available. This is also how an unclaimed account (made on the
+    # fly after a restart) gets its real key back: only the key its id was derived from can take it (step 3), so
+    # knowing someone's user id is not enough to claim their account.
     if sync_key:
         det_hash = hashlib.sha256(sync_key.encode("utf-8")).hexdigest()[:12]
         det_user_id = f"usr_{det_hash}"
@@ -225,6 +223,9 @@ def get_or_create_user(sync_key: str, display_name: str = None, requested_user_i
     id_row = cur.fetchone()
     if id_row:
         if sync_key and id_row["sync_key"] != sync_key:
+            if is_placeholder_key(id_row["sync_key"]):
+                # claiming an unclaimed account: no device linked before the real key proved it may stay linked
+                cur.execute("DELETE FROM devices WHERE user_id = ?", (det_user_id,))
             cur.execute("UPDATE users SET sync_key = ?, last_active = ? WHERE id = ?", (sync_key, now, det_user_id))
         else:
             cur.execute("UPDATE users SET last_active = ? WHERE id = ?", (now, det_user_id))
@@ -247,9 +248,13 @@ def get_or_create_user(sync_key: str, display_name: str = None, requested_user_i
     return det_user_id
 
 # An account row made on the fly (a read or save for an id the server did not know, e.g. right after a restart wiped
-# the database) gets a placeholder key nobody holds. It stays open like a missing account until the first caller
-# with a real sync key claims it, so a phone touching the server first can no longer lock the owner and the keeper out.
+# the database) gets a placeholder key nobody holds. It stays open like a missing account until the sync key its id
+# was derived from (usr_ + hash of the key) claims it, so a phone touching the server first can no longer lock the
+# owner and the keeper out, and knowing the id alone never claims it.
 UNCLAIMED_PREFIX = "UNCLAIMED-"
+
+def is_placeholder_key(key) -> bool:
+    return isinstance(key, str) and key.strip().upper().startswith(UNCLAIMED_PREFIX)
 
 def ensure_user_exists(user_id: str, sync_key: str = None):
     """Guarantees a valid user row exists to prevent any FOREIGN KEY failures."""
@@ -335,24 +340,6 @@ def is_unclaimed(user_id: str) -> bool:
         conn.close()
     return bool(row and str(row["sync_key"] or "").startswith(UNCLAIMED_PREFIX))
 
-def claim_account(user_id: str, sync_key: str) -> bool:
-    """Give an unclaimed account its real sync key. False when the account is claimed already, missing, or the key
-    belongs to another account."""
-    sync_key = (sync_key or "").strip().upper()
-    if not user_id or not sync_key or sync_key.startswith(UNCLAIMED_PREFIX):
-        return False
-    conn = get_db()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT id FROM users WHERE sync_key = ?", (sync_key,))
-        if cur.fetchone():
-            return False
-        cur.execute("UPDATE users SET sync_key = ? WHERE id = ? AND sync_key LIKE ?", (sync_key, user_id, UNCLAIMED_PREFIX + "%"))
-        conn.commit()
-        return cur.rowcount == 1
-    finally:
-        conn.close()
-
 def device_belongs_to_user(device_token: str, user_id: str) -> bool:
     if not device_token or not user_id:
         return False
@@ -375,6 +362,8 @@ def sync_key_matches(user_id: str, sync_key: str) -> bool:
         row = cur.fetchone()
     finally:
         conn.close()
+    if is_placeholder_key(sync_key):
+        return False
     return bool(row and row["sync_key"] and hmac.compare_digest(row["sync_key"], sync_key.strip().upper()))
 
 def account_id_for_sync_key(sync_key: str):
@@ -382,7 +371,7 @@ def account_id_for_sync_key(sync_key: str):
     if not sync_key or not isinstance(sync_key, str):
         return None
     key = sync_key.strip().upper()
-    if not key or key in ("OFFLINE", "DEFAULT_READER"):
+    if not key or key in ("OFFLINE", "DEFAULT_READER") or is_placeholder_key(key):
         return None
     conn = get_db()
     try:
@@ -447,8 +436,8 @@ def export_backup_data(user_id: str, novel_id: str = None):
 
         cur.execute("SELECT sync_key FROM users WHERE id = ?", (user_id,))
         u_row = cur.fetchone()
-        if u_row:
-            sync_key = u_row["sync_key"]
+        if u_row and not is_placeholder_key(u_row["sync_key"]):
+            sync_key = u_row["sync_key"]  # an unclaimed account's placeholder is never handed out
 
     conn.close()
     return {
@@ -472,19 +461,25 @@ def import_backup_data(data: dict, user_id: str, sync_key: str = None):
 
     owner_dict = data.get("owner") if isinstance(data.get("owner"), dict) else {}
     effective_sync_key = (sync_key or data.get("sync_key") or owner_dict.get("sync_key") or "").strip().upper()
+    if is_placeholder_key(effective_sync_key):
+        effective_sync_key = ""
     if effective_sync_key:
         cur.execute("SELECT id FROM users WHERE sync_key = ?", (effective_sync_key,))
         owner = cur.fetchone()
         if owner:
             # Reconcile user_id so books and progress restore directly to the owner of this sync key
             user_id = owner["id"]
-        elif claim_account(user_id, effective_sync_key):
-            pass  # the account was made on the fly after a restart: it is this key's now, restore into it
         else:
+            # The key's own account (usr_ + hash of the key). An unclaimed row made on the fly after a restart gets
+            # its real key back here; any other unclaimed id is never claimed by a key it was not derived from.
             det_hash = hashlib.sha256(effective_sync_key.encode("utf-8")).hexdigest()[:12]
             det_user_id = f"usr_{det_hash}"
             user_id = det_user_id
             ensure_user_exists(user_id, sync_key=effective_sync_key)
+            cur.execute("SELECT sync_key FROM users WHERE id = ?", (user_id,))
+            prev = cur.fetchone()
+            if prev and is_placeholder_key(prev["sync_key"]):
+                cur.execute("DELETE FROM devices WHERE user_id = ?", (user_id,))  # see get_or_create_user step 3
             cur.execute("UPDATE users SET sync_key = ? WHERE id = ?", (effective_sync_key, user_id))
             conn.commit()
     else:

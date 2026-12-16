@@ -1659,7 +1659,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
 
             # When a visitor opens the plain link for the first time without a sync key,
             # generate an isolated profile so they get their own fresh library
-            if not sync_key or sync_key in ("OFFLINE", "DEFAULT_READER"):
+            if not sync_key or sync_key in ("OFFLINE", "DEFAULT_READER") or database.is_placeholder_key(sync_key):
                 import hashlib
                 sync_key = f"READER-{secrets.token_hex(6).upper()}"
                 det_hash = hashlib.sha256(sync_key.encode("utf-8")).hexdigest()[:12]
