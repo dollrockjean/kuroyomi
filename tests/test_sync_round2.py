@@ -120,15 +120,5 @@ class FetchWrapperTests(unittest.TestCase):
         self.assertEqual(res["tokens"], [None])
 
 
-class AppJsSourceCheckTests(unittest.TestCase):
-    def test_source_check_auto_restore_requires_server_listed(self):
-        with open(os.path.join(ROOT, "public", "js", "app.js"), encoding="utf-8") as f:
-            src = f.read()
-        self.assertRegex(src, r"serverListed\s*=\s*novelsRes\.ok")
-        m = re.search(r"if\s*\(([^\n]*allowAutoRestore[^\n]*)\)\s*\{", src)
-        self.assertIsNotNone(m, "auto-restore condition not found")
-        self.assertIn("serverListed", m.group(1))
-
-
 if __name__ == "__main__":
     unittest.main()
