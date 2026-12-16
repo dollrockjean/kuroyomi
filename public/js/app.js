@@ -2390,7 +2390,9 @@ const App = {
   // library with no word. Now a refusal is said once and not retried for 10 minutes (each try uploads the library).
   // Resolves true when the server took it.
   async restoreMirrorToServer(backup, userId, count) {
-    if (this._restoreRefusedUntil && Date.now() < this._restoreRefusedUntil) return false;
+    // The wait belongs to the account that was refused: another account on this phone may restore right away.
+    if (this._restoreRefusedUntil && Date.now() < this._restoreRefusedUntil
+        && (this._restoreRefusedFor === undefined || this._restoreRefusedFor === userId)) return false;
     this.showToast(`Restoring ${count} novel(s) to cloud...`);
     let why = 'unreachable';
     try {
@@ -2416,6 +2418,7 @@ const App = {
       console.warn('Auto-restore failed:', e);
     }
     this._restoreRefusedUntil = Date.now() + 10 * 60 * 1000;
+    this._restoreRefusedFor = userId;
     const reason = why === 'unlinked' ? ' (this device is not linked to your library right now)'
       : why === 'refused' ? ' (the server would not take them)' : ' (the server did not answer)';
     this.showToast(`Could not put ${count} book(s) back on the server${reason}. They are still saved on this device.`);

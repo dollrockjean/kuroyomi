@@ -190,6 +190,10 @@ const scenarios = {
     const n = restores.length;
     out.second = await App.restoreMirrorToServer(backup, 'u1', 2);
     out.secondFetches = restores.length - n;
+    // the 10-minute wait is only for the refused account: another account on this phone still tries
+    const m = restores.length;
+    await App.restoreMirrorToServer(backup, 'u2', 1);
+    out.otherAccountFetches = restores.length - m;
     App._restoreRefusedUntil = 0;
     mode = 'ok';
     toasts.length = 0;

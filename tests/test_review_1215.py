@@ -201,6 +201,7 @@ class AppPillAndRestoreTests(unittest.TestCase):
         self.assertEqual(r["keySent"], "KEY-AAAA-BBBB")
         self.assertIs(r["second"], False)
         self.assertEqual(r["secondFetches"], 0)
+        self.assertEqual(r["otherAccountFetches"], 1, "one account's refusal held back another account's restore")
         self.assertIs(r["third"], True)
         self.assertIn("Auto-restored 2", " ".join(r["toastsThird"]))
         self.assertIs(r["fourth"], False)
