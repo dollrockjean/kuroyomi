@@ -5,6 +5,8 @@ copy stale while the pass logged "ok" and --once exited 0. They are now counted 
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,7 +37,10 @@ def make_keeper_dir(d, books=(), progress=None):
 
 def log_text(d):
     p = os.path.join(d, "keeper.log")
-    return open(p, encoding="utf-8").read() if os.path.exists(p) else ""
+    if not os.path.exists(p):
+        return ""
+    with open(p, encoding="utf-8") as f:
+        return f.read()
 
 
 def run_main(d):
@@ -125,6 +130,86 @@ class KeeperFailuresAreNotOkTests(unittest.TestCase):
                 self.assertEqual(run_main(d), 0)
             self.assertTrue(os.path.exists(os.path.join(d, "books", "b1.json")))
             self.assertIn("ok {", log_text(d))
+
+
+_NODE = shutil.which("node")
+_REVIEW_HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "review_1215_harness.js")
+
+
+def run_review_harness(name):
+    out = subprocess.run([_NODE, _REVIEW_HARNESS, name], capture_output=True, text=True, timeout=60)
+    if out.returncode != 0:
+        raise AssertionError("harness failed (%s): %s" % (name, out.stderr[-1500:]))
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    if isinstance(res, dict) and "harnessError" in res:
+        raise AssertionError("scenario %s errored: %s" % (name, res["harnessError"][:600]))
+    return res
+
+
+@unittest.skipUnless(_NODE, "node is not installed on this machine")
+class AppPillAndRestoreTests(unittest.TestCase):
+    """The sync pill tells the truth about queued reading spots; refused restores are said; unclaimed accounts are claimed."""
+
+    def test_flush_fail_shows_local_only(self):
+        r = run_review_harness("flush-fail")
+        self.assertEqual(r["label"], "LOCAL ONLY")
+        self.assertEqual(r["queue"], ["a"])
+
+    def test_flush_partial_keeps_local_only(self):
+        r = run_review_harness("flush-partial")
+        self.assertEqual(r["label"], "LOCAL ONLY")
+        self.assertEqual(r["queue"], ["b"])
+
+    def test_flush_all_sent_says_synced(self):
+        r = run_review_harness("flush-all-sent")
+        self.assertEqual(r["label"], "SYNCED")
+        self.assertEqual(r["queue"], [])
+
+    def test_flush_foreign_only_leaves_label(self):
+        r = run_review_harness("flush-foreign-only")
+        self.assertEqual(r["label"], "SAVED")
+
+    def test_flush_keeps_saved_copy_label(self):
+        r = run_review_harness("flush-keeps-saved-copy")
+        self.assertEqual(r["label"], "SAVED COPY")
+
+    def test_online_with_queue_never_says_online(self):
+        r = run_review_harness("online-with-queue")
+        self.assertNotIn(["synced", "ONLINE"], r["queued"]["calls"])
+        self.assertEqual(r["queued"]["label"], "LOCAL ONLY")
+        self.assertEqual(r["empty"]["label"], "ONLINE")
+
+    def test_live_save_with_queue_stays_local_only(self):
+        r = run_review_harness("live-save-with-queue")
+        self.assertEqual(r["label"], "LOCAL ONLY")
+
+    def test_reconcile_claims_unclaimed_account(self):
+        r = run_review_harness("reconcile-unclaimed")
+        self.assertGreaterEqual(r["unclaimed"], 1)
+        self.assertEqual(r["claimed"], 0)
+
+    def test_unlink_sends_sync_key(self):
+        r = run_review_harness("unlink-sends-key")
+        self.assertEqual((r["body"] or {}).get("sync_key"), "KEY-AAAA-BBBB")
+
+    def test_restore_refused_is_said_and_not_retried(self):
+        r = run_review_harness("restore-refused")
+        self.assertIs(r["first"], False)
+        joined = " ".join(r["toastsFirst"])
+        self.assertIn("Could not put 2 book(s) back on the server", joined)
+        self.assertIn("not linked", joined)
+        self.assertEqual(r["keySent"], "KEY-AAAA-BBBB")
+        self.assertIs(r["second"], False)
+        self.assertEqual(r["secondFetches"], 0)
+        self.assertIs(r["third"], True)
+        self.assertIn("Auto-restored 2", " ".join(r["toastsThird"]))
+        self.assertIs(r["fourth"], False)
+        self.assertIn("did not answer", " ".join(r["toastsFourth"]))
+
+    def test_clear_offline_copy_respects_queue(self):
+        r = run_review_harness("clear-offline-copy")
+        self.assertEqual(r["queued"], "LOCAL ONLY")
+        self.assertEqual(r["empty"], "SYNCED")
 
 
 if __name__ == "__main__":
