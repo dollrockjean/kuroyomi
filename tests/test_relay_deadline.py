@@ -129,10 +129,10 @@ class RelayDeadline(unittest.TestCase):
         self.assertEqual(edge_calls, [])
         self.assertEqual(len(kokoro_calls), 1)
 
-    def test_plain_kokoro_fallback_to_edge_has_no_deadline(self):
+    def test_plain_kokoro_fallback_to_edge_keeps_to_the_line_budget(self):
         h, total, edge_calls, kokoro_calls = self.run_line("am_michael", lambda v, t: (20.0, None), lambda d: (1.0, MP3))
         self.assertEqual(h.sent_status, 200)
-        self.assertEqual(edge_calls, [None])
+        self.assertEqual(edge_calls, [float(server.KOKORO_LINE_BUDGET_SECONDS - 20)])
         self.assertEqual(h.sent_headers.get("X-BYoB-Engine"), "edge")
 
 

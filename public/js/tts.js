@@ -38,7 +38,7 @@ const TTSEngine = {
   // engineMode is what he picked; engineActive is what the audio now playing actually came from.
   // In Auto the app uses the PC whenever it answers and falls straight back to Edge when it does
   // not, mid-chapter included, because every paragraph is fetched on its own.
-  engineMode: 'edge',               // 'auto' | 'kokoro' | 'edge' (Edge by default until Kokoro is measured; a saved choice wins)
+  engineMode: 'auto',               // 'auto' | 'kokoro' | 'edge' (his PC whenever it is up; a saved choice wins)
   engineActive: 'edge',
   kokoroVoice: '',                  // '' = use the match for the chosen Edge voice
   kokoro: null,                     // { device, deviceName, rtf } while the PC is up; never its address
@@ -64,7 +64,7 @@ const TTSEngine = {
   ENGINE_PROBE_MS: 30000,           // re-ask the server at most this often
   ENGINE_PROBE_TIMEOUT_MS: 20000,   // the free host sleeps and wakes slowly; 6 s called it dead
   ENGINE_RETRY_MS: [2000, 4000, 8000, 15000, 30000],  // keep asking until the PC turns up
-  KOKORO_RELAY_TIMEOUT_MS: 12000,   // a paragraph the PC has not rendered yet, over two hops
+  KOKORO_RELAY_TIMEOUT_MS: 32000,   // longer than the server's own 26 s for a line, so the server answers first
   STUDIO_RELAY_TIMEOUT_MS: 50000,   // Studio is slower: ~7 s for a long paragraph, ~25 s on its first line after a PC restart (12 s made it fall back to Edge, 2026-12-03)
   PC_FAIL_STREAK_MAX: 3,            // PC lines in a row the server could not read before the book moves to Edge
   _pcFailStreak: 0,
@@ -162,6 +162,40 @@ const TTSEngine = {
   },
 
   // Same rules as INTERJECTIONS in tools/pronounce.py (Kokoro), so Edge and the device voice match.
+  // A stage direction standing on its own (*gasp*, [cough]) becomes a pause; inside a sentence
+  // ("a long *sigh* escaped") the word is kept. Mirrors sound_cues in tools/speechclean.py.
+  soundCues(text) {
+    const word = '(?:gasp|sigh|cough|sniffle|sniff|sob|groan|moan|grunt|chuckle|giggle|snort|gulp|yawn|'
+      + 'pant|wheeze|whimper|sneeze|hiccup|inhale|exhale|clears? throat|pause|silence)(?:s|es|ed|ing|ps|ping|bing|bed)?';
+    const how = '(?:\\s+(?:softly|quietly|loudly|heavily|deeply|sharply|weakly|nervously))?';
+    const re = new RegExp('(^|[.!?…"”]\\s*)(?:\\*+|_|~|\\[|\\(|\\{|【)\\s*' + word + how
+      + '\\s*[.!…]*\\s*(?:\\*+|_|~|\\]|\\)|\\}|】)[.!…]*(?=\\s*(?:$|[A-Z"“*\\[(【]))', 'gi');
+    let before = null;
+    let t = text;
+    while (before !== t) { before = t; t = t.replace(re, '$1 … '); }
+    return t;
+  },
+
+  // Writing an English voice cannot say (see drop_unsayable in tools/speechclean.py).
+  dropUnsayable(text) {
+    return text
+      .replace(/[\u2460-\u24ff\uff01-\uff5e]+/g, m => m.normalize('NFKC'))
+      .replace(/\u3002/g, '. ').replace(/\u3001/g, ', ')
+      .replace(/[\u02b0-\u02ff\u0400-\u052f\u0590-\u0fff\u1100-\u11ff\u2e80-\u2fff\u3040-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\uff66-\uffdc\u{20000}-\u{3ffff}]+/gu, ' ');
+  },
+
+  // Stretched and vowel-less sounds the voices spell out or misread ("Noo" is said "new").
+  unstretch(text) {
+    return text
+      .replace(/\b(n|s|g)o{3,}\b/gi, '$1o')
+      .replace(/\b(a)a{2,}(h*)\b/gi, '$1h')
+      .replace(/\bmm+ph\b/gi, 'humph')
+      .replace(/\b(n)gh+\b/gi, '$1guh')
+      .replace(/\b(k)gh+\b/gi, '$1uh')
+      .replace(/\b(b)zz+t*\b/gi, '$1uzz')
+      .replace(/\b(z)zz+\b/gi, '$1uh');
+  },
+
   respellInterjections(text) {
     const rules = [[/mm+[\s-]*h?m+/i, 'mm hum'], [/uh[\s-]+huh/i, 'uh hah'], [/uh[\s-]+uh/i, 'uh uh'],
       [/h+m+/i, 'hum'], [/huh+/i, 'hah'], [/tsk(?:[\s-]*tsk)*/i, 'tisk'], [/heh+/i, 'hehh']];
@@ -220,6 +254,10 @@ const TTSEngine = {
 
     // Arrows, colons, brackets, ratios, em-dashes
     clean = clean.replace(/>>+|—>|->|==>|=>|→|⇒/g, ' — then — ');
+    // Sound-only cues become a pause and writing no English voice can say is dropped (same rules as
+    // tools/speechclean.py), before the brackets that mark a cue are unwrapped below.
+    clean = this.dropUnsayable(this.soundCues(clean));
+    clean = this.unstretch(clean);
     clean = clean.replace(/::+/g, ': ');
     clean = clean.replace(/[\[【《〔「『{](.*?)[\]】》〕」』}]/g, ' $1 ');
     clean = clean.replace(/\((\d+)\s*\/\s*(\d+)\)/g, '($1 of $2)');
@@ -858,7 +896,21 @@ const TTSEngine = {
     this._fgRetryIndex = index;
     this.isLoading = false;
     const waits = [1500, 3000, 5000, 8000, 12000, 15000];
-    if (this._fgRetry > waits.length) {
+    // The server answered and refused this line (not offline): retry, then skip it and read on. Three
+    // skipped in a row means the voice itself is down, which ends in the pause below.
+    if (this._fgRetry > 2 && why === 'line' && navigator.onLine !== false && (this._skipRun || 0) < 3) {
+      this._skipRun = (this._skipRun || 0) + 1;
+      this._fgRetry = 0;
+      this.logEvent(`paragraph ${index}: the voice could not read this line, skipping it`);
+      if (window.App && typeof window.App.showToast === 'function') {
+        window.App.showToast('Skipped one line the voice could not read.');
+      }
+      setTimeout(() => {
+        if (this.playbackSessionId === sessionId && this.isPlaying && !this.isPaused) this.speakParagraph(index + 1);
+      }, 100);
+      return true;
+    }
+    if (this._fgRetry > waits.length || (why === 'line' && this._skipRun >= 3 && this._fgRetry > 2)) {
       this._fgRetry = 0;
       this.pauseWithReason(navigator.onLine === false
         ? "You're offline and this part isn't saved on the phone."
@@ -2054,6 +2106,20 @@ const TTSEngine = {
     this.blobCache.clear();
   },
 
+  // He picked (or Auto wants) the PC voice and a line is being made by the backup: say which voice
+  // and why, on screen. Once per reason every two minutes, so a long outage is not a stream of popups.
+  noteBackupVoice(why) {
+    const reason = String(why || 'PC voice not available').slice(0, 80);
+    const now = Date.now();
+    if (this._backupSaid === reason && now - (this._backupSaidAt || 0) < 120000) return;
+    this._backupSaid = reason;
+    this._backupSaidAt = now;
+    this.logEvent(`backup voice (Edge): ${reason}`);
+    if (window.App && typeof window.App.showToast === 'function') {
+      window.App.showToast(`Backup voice (Edge): ${reason}`);
+    }
+  },
+
   markKokoroDown(why) {
     this._kokoroColdUntil = Date.now() + this.KOKORO_COLD_MS;
     this.engineActive = 'edge';
@@ -2226,6 +2292,7 @@ const TTSEngine = {
             const fb = (res.headers && res.headers.get && res.headers.get('X-BYoB-Fallback')) || 'server returned Edge';
             this.lastFallbackReason = 'relay: ' + String(fb).slice(0, 50);
             this.logEvent(`PC voice fell back to Edge (${fb})`);
+            this.noteBackupVoice(fb);
             // One line the PC could not read is not the PC being gone: only a run of them is.
             this._pcFailStreak = (this._pcFailStreak || 0) + 1;
             if (this._pcFailStreak >= this.PC_FAIL_STREAK_MAX) this.markKokoroDown(fb);
@@ -2249,8 +2316,8 @@ const TTSEngine = {
           } else if (err && err.busy) {
             // Still busy after the retries: this one paragraph uses Edge, but the PC stays the voice.
             this.logEvent(`server still busy (${why}), this paragraph uses Edge`);
-          } else if (relayErr || (err && err.name === 'AbortError')) {
-            // The server itself did not answer (offline, timed out): the PC voice is out of reach.
+          } else if (relayErr && relayErr.name !== 'AbortError') {
+            // The server itself could not be reached: the PC voice is out of reach.
             this.markKokoroDown(why);
           } else {
             // The server answered with a failure for this one line (an odd line the voice choked on).
@@ -2286,6 +2353,10 @@ const TTSEngine = {
           clearTimeout(timer);  // only once the body is in: a stalled body is aborted like a stalled answer
           const blobUrl = await storeBlob(blob, edgeKey);
           this.noteNetworkBack();
+          if (this.engineMode !== 'edge') {
+            this.noteBackupVoice(this.kokoroUsable() ? this.lastFallbackReason
+              : (this.lastFallbackReason || this.engineProbeReason));
+          }
           this.engineActive = 'edge';
           this.updateEngineUI();
           return blobUrl;
@@ -2997,6 +3068,7 @@ const TTSEngine = {
 
       await started;
       if (this.playbackSessionId !== sessionId) return;
+      this._skipRun = 0;
       try {
         this.audioElement.playbackRate = this.rate || 1.0;
         this.audioElement.defaultPlaybackRate = this.rate || 1.0;
@@ -3027,7 +3099,8 @@ const TTSEngine = {
       }
       if (this.isNoSignal()) this.warnRanOut(document.hidden);
       if (this.holdInBackgroundInsteadOfDevice(index, err && err.name ? err.name : 'error')) return;
-      if (this.retryCloudInsteadOfDevice(index, err && err.name ? err.name : 'error')) return;
+      const lineOnly = /returned status (?!429)/.test((err && err.message) || '');
+      if (this.retryCloudInsteadOfDevice(index, lineOnly ? 'line' : (err && err.name ? err.name : 'error'))) return;
       this.logEvent(`cloud voice failed (${err && err.name ? err.name : 'error'}), using device voice for paragraph ${index}`);
       console.warn('Cloud TTS synthesis failed, using device voice fallback for this paragraph:', err);
       this.releaseAudioSession();

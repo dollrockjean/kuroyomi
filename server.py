@@ -79,6 +79,10 @@ def normalize_text_for_narration(text: str) -> str:
     # 3. Unwrap decorated names/titles: <<Herald>>, <Herald>, «Herald», ‹Herald›, 〈Herald〉
     clean = re.sub(r"<{1,3}\s*([^<>\n]{1,120}?)\s*>{1,3}", r" \1 ", clean)
     clean = re.sub(r"[«‹〈]\s*([^«»‹›〈〉\n]{1,120}?)\s*[»›〉]", r" \1 ", clean)
+    # 3a. Sound-only cues become a pause, characters no English voice can say are dropped, stretched
+    # sounds are made sayable, and a CV "resume" is spelled so it is said that way (speechclean.py).
+    clean = _speechclean.drop_unsayable(_speechclean.sound_cues(clean))
+    clean = _speechclean.cv_resume(_speechclean.unstretch(clean))
     # 4. Convert evolution / transition arrows like >> or -> or ==> into natural spoken pauses
     clean = re.sub(r">>+|—>|->|==>|=>|→|⇒", " — evolving to — ", clean)
     # 5. Convert double colons into single colon
@@ -459,6 +463,8 @@ PC_MIN_ASK_SECONDS = 3
 # up - and marked the whole PC voice down - by the time the stand-in line was ready. Everything the
 # server tries for one Studio line now fits inside this, with room for the trip back.
 STUDIO_LINE_BUDGET_SECONDS = 46
+# The same for a plain Kokoro line: PC ask, retry and Edge all fit inside what the phone waits (32 s).
+KOKORO_LINE_BUDGET_SECONDS = 26
 # Studio's first ask is capped below the whole budget so the Kokoro stand-in keeps a real chance, and
 # the Edge fallback gets only what is left of the same deadline (answer a quick 503 under the minimum).
 STUDIO_FIRST_ASK_SECONDS = 38
@@ -1249,7 +1255,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 if info:
                     kvoice = query.get("kvoice", [voice])[0]
                     studio = kvoice.startswith("vs_")
-                    line_deadline = (time.time() + STUDIO_LINE_BUDGET_SECONDS) if studio else None
+                    line_deadline = time.time() + (STUDIO_LINE_BUDGET_SECONDS if studio else KOKORO_LINE_BUDGET_SECONDS)
                     # Studio renders slower than Kokoro (and ~25 s for its first line after a restart).
                     audio_data = fetch_kokoro_audio_retry(info, text, kvoice,
                                                           timeout=STUDIO_FIRST_ASK_SECONDS if studio else 20,

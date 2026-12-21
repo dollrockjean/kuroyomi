@@ -39,6 +39,14 @@ function fakeFetch(url, opts) {
     });
   }
   const bytes = new Uint8Array(400).fill(7);
+  if (scenario === 'refused-line-skips') {
+    if (/Refused/.test(text)) return Promise.resolve({ ok: false, status: 503, headers: { get: () => null }, blob: async () => new Blob([]) });
+  }
+  if (scenario === 'slow-pc-line') {
+    const viaPc = u.searchParams.get('engine') === 'kokoro';
+    if (viaPc && /Slow/.test(text)) { const e = new Error('aborted'); e.name = 'AbortError'; return Promise.reject(e); }
+    return Promise.resolve({ ok: true, status: 200, headers: { get: (k) => (k === 'X-BYoB-Engine' ? (viaPc ? 'kokoro' : 'edge') : null) }, blob: async () => new Blob([bytes]) });
+  }
   if (scenario === 'bad-line-keeps-voice') {
     const viaPc = u.searchParams.get('engine') === 'kokoro';
     if (viaPc && /Bad/.test(text)) {
@@ -159,6 +167,8 @@ const paragraphs = {
   'stall-tank-ready-slow': ['Line zero here.', 'Line one here.'],
   'stall-thaw': ['Stuck line here.', 'After the stuck line.'],
   'stall-moving': ['Line zero here.', 'Line one here.'],
+  'refused-line-skips': ['Refused line here.', 'The line after it.'],
+  'slow-pc-line': ['Placeholder line.'],
 }[scenario];
 const els = paragraphs.map((t) => ({
   innerText: t, textContent: t,
@@ -184,6 +194,7 @@ const skew = { ms: 0 };
 class SkewDate extends Date { static now() { return super.now() + skew.ms; } }
 const toasts = [];
 const tankNotes = [];
+if (scenario === 'refused-line-skips' || scenario === 'slow-pc-line') win.App = { showToast: (m) => toasts.push(m) };
 if (/^stall-/.test(scenario)) {
   win.App = { showToast: (m) => toasts.push(m) };
   const clip = () => new Blob([new Uint8Array(400).fill(7)]);
@@ -243,6 +254,7 @@ if (LOCK) {
   T.setupMediaSession();
 }
 const H = mediaSession.handlers;
+T.engineModeAtLoad = T.engineMode;
 T.engineMode = 'edge';
 const events = [];
 T.logEvent = (m) => events.push(m);
@@ -305,6 +317,21 @@ async function tick(n, ms) {
     await tick(15, 100);
     out.index = T.currentIndex;
     out.events = events.filter((e) => /timed out/.test(e));
+  } else if (scenario === 'refused-line-skips') {
+    T.start(0);
+    await sleep(9000);                        // two retries (1.5 s, 3 s), then the skip
+    out.index = T.currentIndex;
+    out.isPaused = T.isPaused;
+    out.isPlaying = T.isPlaying;
+    out.fetched = fetched;
+    out.toasts = toasts;
+  } else if (scenario === 'slow-pc-line') {
+    out.defaultMode = T.engineModeAtLoad;
+    T.engineMode = 'kokoro';
+    T.kokoro = { device: 'cpu', deviceName: 'test', rtf: 10 };
+    await T.getAudioBlobUrl('Slow line one.', 'en-US-BrianNeural', '+0%', undefined, 0);
+    out.usableAfterOneSlow = T.kokoroUsable();
+    out.toasts = toasts;
   } else if (scenario === 'bad-line-keeps-voice') {
     T.engineMode = 'kokoro';
     T.kokoro = { device: 'cpu', deviceName: 'test', rtf: 10 };
