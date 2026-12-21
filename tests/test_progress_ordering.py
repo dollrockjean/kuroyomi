@@ -14,6 +14,7 @@ class MockHandler:
 
     reads_open = staticmethod(server.NovelReaderHandler.reads_open)
     is_authorized = server.NovelReaderHandler.is_authorized
+    query_sync_key = server.NovelReaderHandler.query_sync_key
 
     def send_json(self, data, status=200):
         self.sent_json = data

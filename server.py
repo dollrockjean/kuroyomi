@@ -1128,7 +1128,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             # open someone else's book and its chapter ids.
             owner_uid = nov_row["user_id"]
             if (not self.reads_open() and owner_uid and owner_uid not in OPEN_USER_IDS
-                    and not self.is_authorized(owner_uid, query.get("sync_key", [""])[0] or None)):
+                    and not self.is_authorized(owner_uid, self.query_sync_key(query))):
                 conn.close()
                 self.deny()
                 return
@@ -1447,7 +1447,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             conn.close()
             user_id = query.get("user_id", [""])[0]
             if not user_id or not database.user_exists(user_id) \
-                    or not self.is_authorized(user_id, query.get("sync_key", [""])[0]):
+                    or not self.is_authorized(user_id, self.query_sync_key(query)):
                 self.deny()
                 return
             info = kokoro_get(user_id)

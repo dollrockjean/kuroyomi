@@ -206,6 +206,36 @@ const scenarios = {
     out.toastsFourth = toasts.slice();
     return out;
   },
+  async 'delete-refused'() {
+    // 2026-12-21: a delete the server refused (401 not linked, 5xx) was toasted as "Deleted" with the book still there.
+    const out = {};
+    for (const mode of ['ok', '401', '500']) {
+      const toasts = [], alerts = [], deletes = [];
+      const fetchFn = async (url, opts) => {
+        const p = String(url).split('?')[0];
+        if (p !== '/api/novels/delete') return jsonRes({});
+        deletes.push(JSON.parse(opts.body));
+        if (mode === '401') return statusRes(401, { error: 'This device is not linked to that account.' });
+        if (mode === '500') return htmlRes(500);
+        return jsonRes({ success: true });
+      };
+      const ctx = makeContext([[path.join(JS, 'storage.js'), 'Storage'], [SYNC_JS, 'SyncService'], [APP_JS, 'App']],
+        { fetch: fetchFn, confirm: () => true, alert: m => { alerts.push(String(m)); } });
+      makeBadge(ctx);
+      ctx.SyncService.currentUserId = 'u1';
+      ctx.Storage.setUserId('u1');
+      ctx.Storage.setSyncKey('KEY-AAAA-BBBB');
+      ctx.IDB = { removeNovelFromMirror: async () => {} };
+      const App = ctx.App;
+      App.showToast = m => { toasts.push(String(m)); };
+      App.showLoading = () => {};
+      App.hideLoading = () => {};
+      App.loadLibrary = async () => {};
+      await App.deleteNovel('n1', 'Book One');
+      out[mode] = { toasts, alerts, keySent: deletes[0] && deletes[0].sync_key };
+    }
+    return out;
+  },
   async 'clear-offline-copy'() {
     const out = {};
     for (const withQueue of [true, false]) {

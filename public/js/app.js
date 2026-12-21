@@ -2892,7 +2892,7 @@ const App = {
       }
 
       // 2. Delete from server
-      await fetch('/api/novels/delete', {
+      const res = await fetch('/api/novels/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2901,11 +2901,19 @@ const App = {
           sync_key: Storage.getSyncKey() || '' // proves the account while the server holds it unclaimed after a restart
         })
       });
+      // A refusal (401 not linked, 400, 5xx) leaves the book on the server: it must not be reported as deleted.
+      const data = await res.json().catch(() => ({}));
+      const removed = !!(res.ok && data && data.success !== false);
 
-      // 3. Reload library WITHOUT auto-restore so it stays deleted
+      // 3. Reload library WITHOUT auto-restore so it stays deleted (a refused delete shows the book again, and the
+      // good load puts it back in the device mirror)
       await this.loadLibrary(false);
       this.hideLoading();
-      this.showToast(`Deleted "${title}"`);
+      if (removed) {
+        this.showToast(`Deleted "${title}"`);
+      } else {
+        alert(`Delete failed: the server kept "${title}" (${(data && data.error) || 'HTTP ' + res.status}).`);
+      }
     } catch (e) {
       this.hideLoading();
       alert('Delete failed: ' + e.message);
