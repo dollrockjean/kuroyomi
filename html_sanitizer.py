@@ -14,16 +14,23 @@ ALLOWED_TAGS = {
     "li", "a", "img", "ruby", "rt", "rp", "figure", "figcaption", "table", "thead", "tbody", "tr", "td", "th",
 }
 VOID_TAGS = {"br", "hr", "wbr", "img"}
-# Elements whose content must disappear with the tag, not be unwrapped into the page
+# Elements whose content must disappear with the tag, not be unwrapped into the page. Only raw-text/script-like
+# elements: form, button, head, audio, video and canvas are just unwrapped, so an unclosed one cannot eat the chapter.
 DROP_WITH_CONTENT = {
     "script", "style", "iframe", "frame", "frameset", "object", "embed", "noscript", "noembed", "noframes", "template",
-    "svg", "math", "form", "textarea", "select", "button", "title", "head", "applet", "audio", "video", "canvas",
-    "xmp", "plaintext", "listing",
+    "svg", "math", "textarea", "select", "title", "applet", "xmp", "plaintext", "listing",
 }
+# A close tag for one of these, opened before a skip began, proves the skipped element was never closed
+_BLOCK_CLOSE = {"p", "div", "li", "blockquote", "td", "th", "tr", "table", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+# If one of these is never closed at the top level, its text is given back as plain text at the end
+_RECOVER = {"iframe", "select", "title", "textarea"}
 
 _CLASS_OK = re.compile(r"^[A-Za-z0-9_\- ]{1,200}$")
 _ID_OK = re.compile(r"^[A-Za-z0-9_\-:.]{1,100}$")
 _DIGITS = re.compile(r"^[0-9]{1,9}$")
+# A & that does not start a complete entity (AT&T, Q&A) is plain text; HTMLParser would invent a ";" for it
+_BARE_AMP = re.compile(r"&(?!(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});)")
 _ENTITY_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,31}$")
 _CHARREF = re.compile(r"^(?:[0-9]{1,7}|[xX][0-9A-Fa-f]{1,6})$")
 _DATA_IMG = re.compile(r"^data:image/(?:png|jpe?g|gif|webp|avif|bmp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$", re.I)
@@ -85,6 +92,9 @@ class _Sanitizer(HTMLParser):
         self.out = []
         self.stack = []
         self.skip = 0
+        self.skip_depth = 0  # len(stack) when the current skip began
+        self.skip_tag = None
+        self.skip_pos = None  # (line, column) just after the start tag that began the current skip
 
     # -- tags
     def handle_starttag(self, tag, attrs):
@@ -96,6 +106,15 @@ class _Sanitizer(HTMLParser):
         if tag in DROP_WITH_CONTENT:
             if tag not in VOID_TAGS:
                 self.skip = 1
+                self.skip_depth = len(self.stack)
+                self.skip_tag = tag
+                line, col = self.getpos()
+                text = self.get_starttag_text() or ""
+                nl = text.count("\n")
+                if nl:
+                    self.skip_pos = (line + nl, len(text) - text.rfind("\n") - 1)
+                else:
+                    self.skip_pos = (line, col + len(text))
             return
         if tag not in ALLOWED_TAGS:
             return  # unwrap: keep the text, lose the element
@@ -117,6 +136,8 @@ class _Sanitizer(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
+        if self.skip and tag in _BLOCK_CLOSE and tag in self.stack[:self.skip_depth]:
+            self.skip = 0  # an enclosing block closed, so the skipped element was never closed: stop swallowing
         if self.skip:
             if tag in DROP_WITH_CONTENT:
                 self.skip -= 1
@@ -135,14 +156,14 @@ class _Sanitizer(HTMLParser):
             self.out.append(html.escape(data, quote=False))
 
     def handle_entityref(self, name):
-        if self.skip:
-            return
-        self.out.append(f"&{name};" if _ENTITY_NAME.match(name) else html.escape(f"&{name};", quote=False))
+        text = f"&{name};" if _ENTITY_NAME.match(name) else html.escape(f"&{name};", quote=False)
+        if not self.skip:
+            self.out.append(text)
 
     def handle_charref(self, name):
-        if self.skip:
-            return
-        self.out.append(f"&#{name};" if _CHARREF.match(name) else html.escape(f"&#{name};", quote=False))
+        text = f"&#{name};" if _CHARREF.match(name) else html.escape(f"&#{name};", quote=False)
+        if not self.skip:
+            self.out.append(text)
 
     # -- everything else is dropped
     def handle_comment(self, data):
@@ -158,13 +179,49 @@ class _Sanitizer(HTMLParser):
         pass
 
 
+_MAX_RECOVER_ROUNDS = 64
+
+
+def _offset(text, line, col):
+    """Absolute index of HTMLParser position (line, col); lines are counted by "\\n" only, like HTMLParser."""
+    idx = 0
+    for _ in range(line - 1):
+        idx = text.find("\n", idx) + 1
+    return idx + col
+
+
+def _run(raw_html):
+    """Sanitize once. Returns (output, rest): rest is the raw source after a never-closed top-level
+    iframe/select/title/textarea start tag (to be sanitized again as ordinary markup), else None."""
+    parser = _Sanitizer()
+    fed = _BARE_AMP.sub("&amp;", raw_html)
+    parser.feed(fed)
+    parser.close()
+    rest = None
+    if parser.skip and parser.skip_tag in _RECOVER and not parser.stack and parser.skip_pos:
+        rest = fed[_offset(fed, *parser.skip_pos):]  # raw source, so it parses the same on every Python version
+    while parser.stack:  # close anything left open so it cannot swallow the surrounding page
+        parser.out.append(f"</{parser.stack.pop()}>")
+    return "".join(parser.out), rest
+
+
 def sanitize_html(raw_html):
     """Return `raw_html` reduced to the allowlisted tags and attributes. Safe to apply repeatedly."""
     if not raw_html:
         return ""
-    parser = _Sanitizer()
-    parser.feed(raw_html)
-    parser.close()
-    while parser.stack:  # close anything left open so it cannot swallow the surrounding page
-        parser.out.append(f"</{parser.stack.pop()}>")
-    return "".join(parser.out)
+    parts = []
+    src = raw_html
+    budget = 2 * len(raw_html) + 1024  # total source re-read by the recovery rounds: a few passes, never 64
+    for _ in range(_MAX_RECOVER_ROUNDS):
+        out, src = _run(src)
+        parts.append(out)
+        if src is None:
+            break
+        budget -= len(src)
+        if budget < 0:
+            break
+    if src is not None:
+        # Absurdly nested: keep the rest as inert text. It already had bare "&" turned into "&amp;", so undo
+        # entities first or "AT&T" would show as "AT&amp;T".
+        parts.append(html.escape(html.unescape(src), quote=False))
+    return "".join(parts)

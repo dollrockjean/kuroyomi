@@ -338,7 +338,7 @@ const SyncService = {
     const reqSeq = record.seq || 0;
 
     try {
-      fetch('/api/progress', {
+      fetchWithTimeout('/api/progress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -349,10 +349,11 @@ const SyncService = {
           paragraph_index: record.paragraph_index,
           scroll_percent: record.scroll_percent,
           client_id: record.client_id,
-          client_ts: record.client_ts
+          client_ts: record.client_ts,
+          client_now: Date.now()
         }),
         keepalive: true
-      }).then(res => res.json()).then(data => {
+      }, 15000).then(res => res.json().then(data => ({ res, data }), () => ({ res, data: null }))).then(({ res, data }) => {
         if (data && data.missing) {
           Storage.queueOfflineProgress(record);
           this.updateStatus('offline', 'RESTORING');
@@ -363,11 +364,20 @@ const SyncService = {
           }
           return;
         }
+        if (!res.ok || !data || !data.success) {
+          // The server answered but did not take the save (error page, 500, JSON without success): keep it, like a network error
+          console.warn('Progress save not accepted, queuing offline:', record.novel_id, 'HTTP', res.status);
+          Storage.queueOfflineProgress(record);
+          this.updateStatus('offline', 'LOCAL ONLY');
+          return;
+        }
         if (data && data.success) {
-          this.updateStatus('synced', 'SAVED');
+          // applied:false = refused as stale: it was not saved, so do not say SAVED
+          this.updateStatus('synced', data.applied === false ? 'ONLINE' : 'SAVED');
           // Anything parked while the connection was bad can go now (the server drops it if it is stale)
           if (Storage.getOfflineProgressQueue().length > 0) this.flushOfflineQueue();
-          if (data.updated_at) {
+          // applied:false = the server refused this save as stale and returned the winner's time: leave local alone
+          if (data.updated_at && data.applied !== false) {
             // A response for an older save must not roll back local progress the reader has since moved past
             const currentLocal = Storage.getLocalProgress(record.novel_id, record.user_id);
             if (!currentLocal || (this._syncSeq && reqSeq >= this._syncSeq)) {
@@ -380,6 +390,8 @@ const SyncService = {
                 savedAt: Math.round(data.updated_at * 1000)
               }, record.user_id);
             }
+          } else if (data.updated_at && data.applied === false) {
+            this.demoteRefusedLocal(record, record.user_id, data.updated_at);
           }
         }
       }).catch(e => {
@@ -392,57 +404,90 @@ const SyncService = {
     }
   },
 
+  // A save the server refused as stale: the server holds a newer spot. Local still carries this device's own clock
+  // stamp, which can look newer than the winner (a fast phone clock) and would then be pushed over it at the next
+  // library or book open. Re-stamp it in server time, just older than the winner, so the newer spot is pulled.
+  demoteRefusedLocal(record, uid, updatedAt) {
+    try {
+      if (!record || !updatedAt) return;
+      const cur = Storage.getLocalProgress(record.novel_id, uid);
+      // Only the spot that was refused: if the reader has moved on since, that newer local save stands.
+      if (!cur || cur.chapterId !== record.chapter_id
+        || (cur.paragraphIndex || 0) !== (record.paragraph_index || 0)) return;
+      const olderThanWinner = Math.round(updatedAt * 1000) - 2000;
+      if ((cur.savedAt || 0) <= olderThanWinner) return;
+      Storage.saveLocalProgress(record.novel_id, { ...cur, savedAt: olderThanWinner }, uid);
+    } catch (e) { console.warn('Could not re-stamp a refused progress save:', e); }
+  },
+
   async flushOfflineQueue() {
     const queue = Storage.getOfflineProgressQueue();
     if (!queue || queue.length === 0) return;
 
     if (this._flushingQueue) return;
     this._flushingQueue = true;
-    const activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
     let syncedCount = 0;
     const failed = [];
-    for (const record of queue) {
-      try {
-        const uid = record.user_id || activeUid;
-        const res = await fetch('/api/progress', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            user_id: uid,
-            novel_id: record.novel_id,
-            volume_id: record.volume_id || 'vol_default',
-            chapter_id: record.chapter_id,
-            paragraph_index: record.paragraph_index,
-            scroll_percent: record.scroll_percent,
-            client_id: record.client_id,
-            client_ts: record.client_ts
-          })
-        });
-        const data = await res.json();
-        if (!(data && data.success)) {
-          failed.push(record);
-          continue;
-        }
-        {
-          syncedCount++;
-          // A replayed save only refreshes local state if the server took it and nothing newer was saved since
-          if (data.updated_at && data.applied !== false && (record.client_ts || 0) >= (this._lastClientTs || 0)) {
-            Storage.saveLocalProgress(record.novel_id, {
-              volumeId: record.volume_id || 'vol_default',
-              chapterId: record.chapter_id,
-              paragraphIndex: record.paragraph_index,
-              scrollPercent: record.scroll_percent,
-              ...(record.extraMeta || {}),
-              savedAt: Math.round(data.updated_at * 1000)
-            }, uid);
+    try {
+      const activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
+      for (const record of queue) {
+        try {
+          const uid = record.user_id || activeUid;
+          const res = await fetchWithTimeout('/api/progress', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user_id: uid,
+              novel_id: record.novel_id,
+              volume_id: record.volume_id || 'vol_default',
+              chapter_id: record.chapter_id,
+              paragraph_index: record.paragraph_index,
+              scroll_percent: record.scroll_percent,
+              client_id: record.client_id,
+              client_ts: record.client_ts,
+              client_now: Date.now()
+            })
+          }, 15000);
+          const data = await res.json().catch(() => null);
+          if (data && data.missing) {
+            failed.push(record); // the server does not have this book yet: keep, no strike
+            continue;
           }
+          if (!(data && data.success)) {
+            // The server answered but would not take it. Count the strike; a record it never takes must not wait forever.
+            record.tries = (record.tries || 0) + 1;
+            if (record.tries >= 8) {
+              console.warn('Dropping a queued progress save the server keeps refusing:', record.novel_id, 'HTTP', res.status);
+            } else {
+              failed.push(record);
+            }
+            continue;
+          }
+          {
+            // applied:false = refused as stale: handled (leaves the queue) but not a saved position
+            if (data.applied !== false) syncedCount++;
+            // A replayed save only refreshes local state if the server took it and nothing newer was saved since
+            if (data.updated_at && data.applied !== false && (record.client_ts || 0) >= (this._lastClientTs || 0)) {
+              Storage.saveLocalProgress(record.novel_id, {
+                volumeId: record.volume_id || 'vol_default',
+                chapterId: record.chapter_id,
+                paragraphIndex: record.paragraph_index,
+                scrollPercent: record.scroll_percent,
+                ...(record.extraMeta || {}),
+                savedAt: Math.round(data.updated_at * 1000)
+              }, uid);
+            } else if (data.updated_at && data.applied === false) {
+              this.demoteRefusedLocal(record, uid, data.updated_at);
+            }
+          }
+        } catch (e) {
+          console.warn('Error syncing queued offline progress:', e);
+          failed.push(record);
         }
-      } catch (e) {
-        console.warn('Error syncing queued offline progress:', e);
-        failed.push(record);
       }
+    } finally {
+      this._flushingQueue = false; // always reset, or one throw stops every later flush
     }
-    this._flushingQueue = false;
 
     // Only drop what actually reached the server; the rest waits for the next attempt. Saves queued while this
     // flush was running are kept too, newest per novel winning.
@@ -549,25 +594,55 @@ const SyncService = {
     const serverProg = new Map((state.progress || []).map(p => [p.novel_id, p]));
     const serverNovels = new Set((state.novels || []).map(n => n.id));
     let pushed = 0, pulled = 0;
+    // A save still waiting in the offline queue may carry this device's own clock: let the queue send it (it adds
+    // client_now, so the server corrects a fast or slow clock) instead of pushing it here uncorrected.
+    const queued = new Set((Storage.getOfflineProgressQueue() || [])
+      .filter(r => r && (!r.user_id || r.user_id === uid)).map(r => r.novel_id));
+    if (queued.size) this.flushOfflineQueue();
     for (const n of (novels || [])) {
       if (!serverNovels.has(n.id)) continue;
       const local = Storage.getLocalProgress(n.id, uid);
       const remote = serverProg.get(n.id);
       const localTs = (local && local.savedAt) || 0;
       const remoteTs = remote ? (remote.updated_at || 0) * 1000 : 0;
-      if (local && local.chapterId && localTs > remoteTs + 1500) {
+      if (local && local.chapterId && localTs > remoteTs + 1500 && !queued.has(n.id)) {
         try {
-          const r = await fetch('/api/progress', {
+          // No client_now here: localTs is in server time once a save was accepted or pulled (saves still on device
+          // time sit in the offline queue, skipped above); shifting it again would let an older spot beat a newer one.
+          const r = await fetchWithTimeout('/api/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               user_id: uid, novel_id: n.id, volume_id: local.volumeId || 'vol_default', chapter_id: local.chapterId,
               paragraph_index: local.paragraphIndex || 0, scroll_percent: local.scrollPercent || 0,
               client_id: Storage.getClientId(), client_ts: localTs, saved_at: localTs / 1000
             })
-          });
-          if (r.ok) pushed++;
-        } catch (e) {}
-      } else if (remote && remoteTs > localTs + 1500) {
+          }, 15000);
+          if (r.ok) {
+            pushed++;
+            const data = await r.json().catch(() => null);
+            const serverTs = data && data.updated_at ? Math.round(data.updated_at * 1000) : 0;
+            // Only touch local state if the reader has not saved something newer while this was in flight
+            const nowLocal = Storage.getLocalProgress(n.id, uid);
+            if (serverTs && (!nowLocal || (nowLocal.savedAt || 0) === localTs)) {
+              if (data.applied === false) {
+                // Refused: the server holds a spot it prefers. Take it (when the state we read still matches it)
+                // and its server-time stamp, so this book is not pushed again at every library open.
+                if (remote && Math.abs(serverTs - remoteTs) <= 1500) {
+                  Storage.saveLocalProgress(n.id, {
+                    ...(local || {}),
+                    volumeId: remote.volume_id, chapterId: remote.chapter_id,
+                    paragraphIndex: remote.paragraph_index || 0, scrollPercent: remote.scroll_percent || 0,
+                    savedAt: serverTs
+                  }, uid);
+                  pulled++; pushed--;
+                }
+              } else {
+                Storage.saveLocalProgress(n.id, { ...(local || {}), savedAt: serverTs }, uid);
+              }
+            }
+          }
+        } catch (e) { console.warn('Reconcile push failed for', n.id, e); }
+      } else if (remote && remoteTs > localTs + 1500 && !queued.has(n.id)) {
         Storage.saveLocalProgress(n.id, {
           ...(local || {}),
           volumeId: remote.volume_id, chapterId: remote.chapter_id,

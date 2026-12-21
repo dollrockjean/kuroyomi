@@ -76,7 +76,8 @@ def reconstruct_paragraphs(raw_text):
                 current_buf = []
             continue
 
-        is_heading_pattern = re.match(r'^(?:chapter|ch|act|part|volume|prologue|epilogue|interlude)', line, re.I)
+        # \b was a literal 0x08 byte, so chapter headings never matched
+        is_heading_pattern = re.match(r'^(?:chapter|ch|act|part|volume|prologue|epilogue|interlude)\b', line, re.I)
         if is_heading_pattern and len(line) < 80:
             if current_buf:
                 paragraphs.append(" ".join(current_buf).strip())

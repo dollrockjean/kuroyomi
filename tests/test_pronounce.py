@@ -39,7 +39,7 @@ class PronounceTests(unittest.TestCase):
         self.check("He wound the clock.", "He wownd the clock.")
         self.check("The wound was deep.", "The wound was deep.")
         self.check("The wind howled.", "The wind howled.")
-        self.check("Wind the rope.", "Wynd the rope.")
+        self.check("Wind the rope.", "Wined the rope.")
         self.check("He dove in.", "He dohv in.")
         self.check("A white dove flew.", "A white dove flew.")
         self.check("They bow down.", "They bough down.")

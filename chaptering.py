@@ -11,12 +11,17 @@ import re
 
 # A real chapter heading: "Chapter 12", "Ch. 12: Title", "Chapter XII", "12. Title",
 # "Prologue", "Epilogue", "Side Story 3", "Interlude", "Afterword"...
+# Kept strict on purpose: the PDF importer tests every line with this, so a loose match turns prose into chapters.
+# Roman numerals must be capitals after a space or dot ("Chill", "Child", "Book Did not" used to match), a bare
+# number needs a space after its separator ("5-year-old", "3.5 kg" used to match), and "Extra"/"Bonus" must stand
+# alone or name a chapter ("Extra cheese was added" used to match).
 _CHAPTER_RE = re.compile(
-    r'^\s*(?:(?:vol(?:ume)?\.?\s*\d+\s*[,:\-–—]?\s*)?'
-    r'(?:chapter|ch\.?|episode|ep\.?|act|part|book)\s*[0-9ivxlcdm]+\b'
-    r'|prologue|epilogue|interlude|afterword|preface|foreword|side\s*story|extra\b|bonus\b'
-    r'|\d{1,4}\s*[:.\-–—]\s*\S)',
-    re.I,
+    r'^\s*(?:(?:(?i:vol(?:ume)?)\.?\s*\d+\s*[,:\-–—]?\s*)?'
+    r'(?i:chapter|ch\.?|episode|ep\.?|act|part|book)(?:\s*\d+\b|(?:\s+|\.\s*)[IVXLCDM]+\b'
+    r'|(?:\s+|\.\s*)(?i:[ivxlcdm]+)(?=\s*(?:$|[:.)])|\s+[\-–—]))'
+    r'|(?i:prologue|epilogue|interlude|afterword|preface|foreword|side\s*story)'
+    r'|(?i:extra|bonus)(?:\s*$|\s*[:\-–—.(#]|\s*\d|\s+(?i:chapter|story|episode|side))'
+    r'|\d{1,4}\s*[:.\-–—]\s+\S|\d{1,4}\s*[:\-–—]\s*[A-Z])',
 )
 # Titles that converters give to page files. These are never chapter starts.
 _PAGE_RE = re.compile(r'^\s*(?:page|pg\.?|p\.)\s*\d+\s*$|^\s*\d+\s*$|\(pages?\s*\d', re.I)

@@ -8,6 +8,14 @@ import html
 import mimetypes
 import xml.etree.ElementTree as ET
 
+def safe_fromstring(data):
+    """ET.fromstring that refuses entity declarations (billion-laughs bombs); a plain DOCTYPE is still fine."""
+    text = data.decode('utf-8', 'ignore') if isinstance(data, (bytes, bytearray)) else data
+    # expat in Python 3.9 has no expansion limit, and UTF-16 documents hide the marker from a byte search
+    if re.search(r'<!ENTITY', text, re.I) or (isinstance(data, (bytes, bytearray)) and re.search(rb'<\x00?!\x00?E\x00?N\x00?T\x00?I\x00?T\x00?Y', bytes(data), re.I)):
+        raise ValueError("Invalid EPUB format: XML entity declarations are not allowed")
+    return ET.fromstring(data)
+
 def clean_tag(tag):
     if '}' in tag:
         return tag.split('}', 1)[1]
@@ -127,7 +135,7 @@ def compute_chapter_fingerprint(content_html):
 def get_opf_path(zf):
     try:
         container = zf.read('META-INF/container.xml')
-        root = ET.fromstring(container)
+        root = safe_fromstring(container)
         for elem in root.iter():
             if clean_tag(elem.tag) == 'rootfile':
                 return elem.attrib.get('full-path')
@@ -193,7 +201,7 @@ def parse_nav_toc(zf, base_dir, manifest):
             ncx_path = (base_dir + ncx_href).lstrip('/')
             norm_path = os.path.normpath(ncx_path).replace('\\', '/')
             if norm_path in zf.namelist():
-                tree = ET.fromstring(zf.read(norm_path))
+                tree = safe_fromstring(zf.read(norm_path))
                 for navpoint in tree.iter():
                     if clean_tag(navpoint.tag) == 'navPoint':
                         label_text = ''
@@ -213,6 +221,11 @@ def parse_nav_toc(zf, base_dir, manifest):
         except Exception:
             pass
     return toc_map
+
+def _loose_text_to_breaks(fragment):
+    """Text sitting between p/h blocks (list items, table cells, bare divs) becomes its own paragraphs, in order."""
+    fragment = re.sub(r'</?(?:p|h[1-6]|blockquote|div|section|article|ul|ol|li|dl|dt|dd|table|thead|tbody|tfoot|tr|pre|figure|figcaption)(?=[\s>/])[^>]*>', '<br/><br/>', fragment, flags=re.I)
+    return re.sub(r'</?(?:td|th)(?=[\s>/])[^>]*>', ' ', fragment, flags=re.I)
 
 def clean_html_content(raw_html, zf, base_dir):
     body_match = re.search(r'<body[^>]*>(.*?)</body>', raw_html, re.I | re.S)
@@ -258,7 +271,17 @@ def clean_html_content(raw_html, zf, base_dir):
     content = re.sub(r'<hr[^>]*>', '<br/><br/>', content, flags=re.I)
 
     # Strategy: Find all leaf text blocks and split into distinct paragraphs
-    raw_blocks = re.findall(r'<(p|h[1-6]|blockquote)[^>]*>(.*?)</\1>', content, re.I | re.S)
+    # (?=[\s>/]) so <pre>, <param>, <progress> are not mistaken for <p>
+    content = re.sub(r'<head[^>]*>.*?</head>', '', content, flags=re.I | re.S)
+    raw_blocks = []
+    last_end = 0
+    for m in re.finditer(r'<(p|h[1-6]|blockquote)(?=[\s>/])[^>]*>(.*?)</\1>', content, re.I | re.S):
+        raw_blocks.append(('p', _loose_text_to_breaks(content[last_end:m.start()])))
+        raw_blocks.append((m.group(1), m.group(2)))
+        last_end = m.end()
+    raw_blocks.append(('p', _loose_text_to_breaks(content[last_end:])))
+    if len(raw_blocks) == 2:  # no p/h/blockquote at all: use the div/br fallback below
+        raw_blocks = []
 
     clean_blocks = []
     pid = 0
@@ -266,8 +289,8 @@ def clean_html_content(raw_html, zf, base_dir):
     if raw_blocks:
         for tag, inner in raw_blocks:
             # If inner contains nested paragraph/heading tags, extract leaf children
-            if re.search(r'<(p|h[1-6])[^>]*>', inner, re.I):
-                nested = re.findall(r'<(p|h[1-6])[^>]*>(.*?)</\1>', inner, re.I | re.S)
+            if re.search(r'<(p|h[1-6])(?=[\s>/])[^>]*>', inner, re.I):
+                nested = re.findall(r'<(p|h[1-6])(?=[\s>/])[^>]*>(.*?)</\1>', inner, re.I | re.S)
                 for n_tag, n_inner in nested:
                     sub_parts = re.split(r'(?:<br\s*/?>\s*){2,}|\n\s*\n', n_inner, flags=re.I)
                     for sub in sub_parts:
@@ -330,7 +353,7 @@ def parse_single_epub(file_bytes, file_name=""):
         base_dir += '/'
         
     opf_xml = zf.read(opf_path)
-    opf_root = ET.fromstring(opf_xml)
+    opf_root = safe_fromstring(opf_xml)
     
     metadata = {
         'title': '',

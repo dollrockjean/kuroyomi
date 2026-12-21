@@ -1,0 +1,420 @@
+// Runs the real public/js reader.js, sync.js, storage.js and autoscroll.js in Node's vm with minimal browser stubs
+// and prints one JSON object for the scenario named on the command line.
+// Usage: node reader_sync_harness.js <scenario>
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const JS = path.join(__dirname, '..', 'public', 'js');
+const scenario = process.argv[2];
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((a, b) => { resolve = a; reject = b; });
+  return { promise, resolve, reject };
+}
+const tick = (ms) => new Promise(r => setTimeout(r, ms || 0));
+const jsonRes = (obj) => ({ ok: true, status: 200, json: async () => obj });
+
+function makeLocalStorage(initial) {
+  const m = new Map(Object.entries(initial || {}));
+  return {
+    getItem: k => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => { m.set(k, String(v)); },
+    removeItem: k => { m.delete(k); },
+    key: i => Array.from(m.keys())[i] || null,
+    get length() { return m.size; },
+  };
+}
+
+// Fresh context; `files` are run in order, each exposing its top-level const as globalThis[name].
+function makeContext(files, extra) {
+  const ctx = {
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+    Promise, JSON, Date, Math, Map, Set, Array, Object, Error,
+    performance: { now: () => Date.now() },
+    requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+    navigator: { onLine: true },
+    localStorage: makeLocalStorage(),
+    document: { createElement: () => { const el = { set textContent(v) { el._t = String(v); }, get innerHTML() { return el._t || ''; } }; return el; }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, documentElement: {}, body: {} },
+    location: { href: 'http://localhost/', origin: 'http://localhost' },
+    Headers: class { constructor() { this.m = new Map(); } has(k) { return this.m.has(k); } set(k, v) { this.m.set(k, v); } },
+  };
+  ctx.window = ctx;
+  ctx.addEventListener = () => {};
+  ctx.scrollBy = () => {};
+  ctx.scrollTo = () => {};
+  Object.assign(ctx, extra || {});
+  vm.createContext(ctx);
+  for (const [file, name] of files) {
+    const src = fs.readFileSync(path.join(JS, file), 'utf8');
+    vm.runInContext(src + `\n;globalThis.__${name} = ${name};`, ctx, { filename: file });
+    ctx[name] = ctx['__' + name];
+  }
+  return ctx;
+}
+
+// Fake sync badge: SyncService.updateStatus writes its text into label.textContent.
+function makeBadge(ctx) {
+  const label = { textContent: '' };
+  const dot = { className: '', style: {}, classList: { add() {} } };
+  ctx.document.getElementById = (id) => (id === 'syncStatusText' ? label : id === 'syncDot' ? dot : id === 'syncStatusBadge' ? {} : null);
+  return { label, dot };
+}
+
+const scenarios = {
+  // Two taps: A's fetch returns after B's. B must stay the open chapter.
+  async 'load-race'() {
+    const fetches = { A: deferred(), B: deferred() };
+    const progressSaves = [];
+    const toasts = [];
+    const ctx = makeContext([['reader.js', 'Reader']], {
+      App: { showLoading() {}, hideLoading() {}, showToast: m => toasts.push(m), switchView() {} },
+      Storage: { getUserId: () => 'u1' },
+      SyncService: { currentUserId: 'u1' },
+      TTSEngine: { refreshParagraphs() {} },
+      IDB: { saveCachedChapter() {}, getChapter: async () => null, getCachedChapter: async () => null },
+      fetch: (url) => fetches[decodeURIComponent(url.split('/').pop())].promise,
+    });
+    const R = ctx.Reader;
+    R.renderChapterHtml = () => {};
+    R.renderTOC = () => {};
+    R.updateProgressPill = () => {};
+    R.prefetchUpcomingChapters = () => {};
+    R.saveCurrentProgress = () => { progressSaves.push(R.currentChapter && R.currentChapter.id); };
+    const chap = id => ({ id, title: id, novel_title: 'N', volume_id: 'v' });
+    const pA = R.loadChapter('A');
+    const pB = R.loadChapter('B');
+    fetches.B.resolve(jsonRes(chap('B')));
+    const rB = await pB;
+    fetches.A.resolve(jsonRes(chap('A')));
+    const rA = await pA;
+    return { current: R.currentChapter && R.currentChapter.id, resultA: rA && rA.id, resultB: rB && rB.id, progressSaves, toasts };
+  },
+
+  // The older load FAILS after the newer one succeeded: no error toast, newer chapter untouched.
+  async 'load-race-error'() {
+    const fetches = { A: deferred(), B: deferred() };
+    const toasts = [];
+    const painted = [];
+    const ctx = makeContext([['reader.js', 'Reader']], {
+      App: { showLoading() {}, hideLoading() {}, showToast: m => toasts.push(m), switchView() {} },
+      Storage: { getUserId: () => 'u1' },
+      SyncService: { currentUserId: 'u1' },
+      TTSEngine: { refreshParagraphs() {} },
+      IDB: { saveCachedChapter() {}, getChapter: async () => null, getCachedChapter: async () => null },
+      fetch: (url) => fetches[decodeURIComponent(url.split('/').pop())].promise,
+    });
+    ctx.document.getElementById = (id) => (id === 'readerContent' ? { set innerHTML(v) { painted.push(v); } } : null);
+    const R = ctx.Reader;
+    R.renderChapterHtml = () => {};
+    R.renderTOC = () => {};
+    R.updateProgressPill = () => {};
+    R.prefetchUpcomingChapters = () => {};
+    R.saveCurrentProgress = () => {};
+    const pA = R.loadChapter('A');
+    const pB = R.loadChapter('B');
+    fetches.B.resolve(jsonRes({ id: 'B', title: 'B', novel_title: 'N', volume_id: 'v' }));
+    await pB;
+    fetches.A.reject(new Error('boom'));
+    const rA = await pA;
+    return { current: R.currentChapter && R.currentChapter.id, resultA: rA, toasts, errorPaints: painted.length };
+  },
+
+  // The remote answer arrives after the user opened another book (switch=1) or not (switch=0, control).
+  async 'remote-sync'() {
+    const doSwitch = process.argv[3] === '1';
+    const fetchD = deferred();
+    const saves = [];
+    const loads = [];
+    const ctx = makeContext([['reader.js', 'Reader']], {
+      App: { currentView: 'reader', showToast() {} },
+      Storage: { getUserId: () => 'u1', getLocalProgress: () => null, saveLocalProgress: (n, p) => saves.push([n, p.chapterId]) },
+      fetch: () => fetchD.promise,
+    });
+    const R = ctx.Reader;
+    R.currentNovel = { id: 'novel-old' };
+    R.currentChapter = { id: 'c1' };
+    R.chapterList = [{ id: 'c1' }, { id: 'c9' }];
+    R.loadChapter = async (id) => { loads.push(id); };
+    const p = R.checkRemoteSync();
+    if (doSwitch) { R.currentNovel = { id: 'novel-new' }; R.currentChapter = { id: 'x1' }; }
+    fetchD.resolve(jsonRes({ progress: { chapter_id: 'c9', volume_id: 'v', updated_at: 4102444800, paragraph_index: 3, scroll_percent: 10 } }));
+    await p;
+    return { saves, loads };
+  },
+
+  async 'queue-keeps-newer'() {
+    const ctx = makeContext([['storage.js', 'Storage']]);
+    const S = ctx.Storage;
+    S.queueOfflineProgress({ novel_id: 'n', chapter_id: 'new', client_ts: 200 });
+    S.queueOfflineProgress({ novel_id: 'n', chapter_id: 'old', client_ts: 100 });
+    const afterOlder = S.getOfflineProgressQueue().map(r => r.chapter_id);
+    S.queueOfflineProgress({ novel_id: 'n', chapter_id: 'newest', client_ts: 300 });
+    const afterNewer = S.getOfflineProgressQueue().map(r => r.chapter_id);
+    return { afterOlder, afterNewer };
+  },
+
+  async 'queue-corrupt'() {
+    const ctx = makeContext([['storage.js', 'Storage']]);
+    const S = ctx.Storage;
+    ctx.localStorage.setItem(S.OFFLINE_QUEUE_KEY, '{}');
+    const objectQueue = S.getOfflineProgressQueue();
+    ctx.localStorage.setItem(S.OFFLINE_QUEUE_KEY, '"text"');
+    const stringQueue = S.getOfflineProgressQueue();
+    S.queueOfflineProgress({ novel_id: 'n', chapter_id: 'c', client_ts: 1 }); // must not throw on a corrupt queue
+    return { objectQueue, stringQueue };
+  },
+
+  // A throw inside the flush must not leave _flushingQueue set forever.
+  async 'flush-throws'() {
+    let fetchCalls = 0;
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    ctx.fetch = async () => { fetchCalls++; return jsonRes({ success: true, applied: true, updated_at: 5 }); };
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.queueOfflineProgress({ novel_id: 'n', chapter_id: 'c', client_ts: 1 });
+    const realGetUserId = S.getUserId;
+    S.getUserId = () => { throw new Error('storage blocked'); };
+    let threw = false;
+    try { await Sync.flushOfflineQueue(); } catch (e) { threw = true; }
+    const flagAfterThrow = !!Sync._flushingQueue;
+    S.getUserId = realGetUserId;
+    await Sync.flushOfflineQueue();
+    return { threw, flagAfterThrow, fetchCallsAfterRecovery: fetchCalls };
+  },
+
+  // Server answers applied:false (stale save): local progress must stay as it was.
+  async 'applied-false'() {
+    const applied = process.argv[3] !== 'false';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    ctx.fetch = async () => jsonRes({ success: true, applied, updated_at: 9999 });
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: 1000 }, 'u1');
+    Sync._syncSeq = 1;
+    Sync.lastPendingProgress = { user_id: 'u1', novel_id: 'n', chapter_id: 'rejected', paragraph_index: 5, scroll_percent: 50, seq: 1, client_ts: 1 };
+    Sync.flushPendingSync();
+    await tick(20);
+    const local = S.getLocalProgress('n', 'u1');
+    return { chapterId: local.chapterId, savedAt: local.savedAt };
+  },
+
+  // A refused save whose spot is still the local one: its device-clock stamp (here far "newer" than the winner)
+  // must be re-stamped just older than the server's winner, so it is never pushed over the newer spot.
+  async 'refused-restamp'() {
+    const viaQueue = process.argv[3] === 'queue';
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    ctx.fetch = async () => jsonRes({ success: true, applied: false, updated_at: 5000 });
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'c8', paragraphIndex: 5, scrollPercent: 50, savedAt: 5180000 }, 'u1');
+    const rec = { user_id: 'u1', novel_id: 'n', chapter_id: 'c8', paragraph_index: 5, scroll_percent: 50, seq: 1, client_ts: 5180000, queued_at: 1 };
+    if (viaQueue) {
+      S.setOfflineProgressQueue([rec]);
+      await Sync.flushOfflineQueue();
+    } else {
+      Sync._syncSeq = 1;
+      Sync.lastPendingProgress = rec;
+      Sync.flushPendingSync();
+    }
+    await tick(20);
+    const local = S.getLocalProgress('n', 'u1');
+    return { chapterId: local.chapterId, paragraphIndex: local.paragraphIndex, savedAt: local.savedAt };
+  },
+
+  // Library-open reconcile. mode: refused | accepted | newer-remote
+  async 'reconcile'() {
+    const mode = process.argv[3];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    let posts = 0;
+    const remoteRow = { novel_id: 'n', volume_id: 'v', chapter_id: 'theirs', paragraph_index: 7, scroll_percent: 70, updated_at: mode === 'newer-remote' ? 5000 : 2000 };
+    ctx.fetch = async (url) => {
+      if (String(url).includes('/api/sync/state')) return jsonRes({ progress: [remoteRow], novels: [{ id: 'n' }] });
+      posts++;
+      return jsonRes({ success: true, applied: mode === 'accepted', updated_at: mode === 'accepted' ? 4000 : 2000 });
+    };
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: mode === 'newer-remote' ? 1000 : 9000000 }, 'u1');
+    const first = await Sync.reconcileProgress([{ id: 'n' }]);
+    const afterFirst = S.getLocalProgress('n', 'u1');
+    const second = await Sync.reconcileProgress([{ id: 'n' }]);
+    return { first, second, posts, chapterId: afterFirst.chapterId, savedAt: afterFirst.savedAt, paragraphIndex: afterFirst.paragraphIndex };
+  },
+
+  // Sync-badge stub: records the last label updateStatus wrote.
+  // (helper scenarios below share it through makeBadge)
+
+  // An errored live save (HTTP 500 with a non-JSON body, or 200 without success) must be queued, not dropped.
+  async 'errored-live-save'() {
+    const mode = process.argv[3]; // 500-html | ok-nosuccess | 500-json
+    const warns = [];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    ctx.console = { log() {}, warn: (...a) => warns.push(a.map(String).join(' ')), error() {} };
+    const badge = makeBadge(ctx);
+    ctx.fetch = async () => {
+      if (mode === '500-html') return { ok: false, status: 500, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+      if (mode === '500-json') return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+      return { ok: true, status: 200, json: async () => ({ hello: 'world' }) };
+    };
+    const Sync = ctx.SyncService;
+    Sync._syncSeq = 1;
+    Sync.lastPendingProgress = { user_id: 'u1', novel_id: 'nov-x', chapter_id: 'c3', paragraph_index: 2, scroll_percent: 20, seq: 1, client_ts: 7 };
+    Sync.flushPendingSync();
+    await tick(20);
+    const q = ctx.Storage.getOfflineProgressQueue();
+    return { queued: q.map(r => [r.novel_id, r.chapter_id]), label: badge.label.textContent, warned: warns.some(w => w.includes('nov-x') && w.includes('500')) };
+  },
+
+  // A save the server refused as stale (applied:false) was not saved: no SAVED badge, not counted in the replay toast.
+  async 'refused-not-saved'() {
+    const mode = process.argv[3]; // live | queue
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    const badge = makeBadge(ctx);
+    const toasts = [];
+    ctx.App = { showToast: m => toasts.push(m) };
+    // queue mode: novel a is refused, novel b is accepted
+    ctx.fetch = async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      return jsonRes({ success: true, applied: mode === 'queue' ? body.novel_id === 'b' : false, updated_at: 5000 });
+    };
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    if (mode === 'live') {
+      Sync._syncSeq = 1;
+      Sync.lastPendingProgress = { user_id: 'u1', novel_id: 'a', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, seq: 1, client_ts: 1 };
+      Sync.flushPendingSync();
+      await tick(20);
+    } else {
+      S.setOfflineProgressQueue([
+        { user_id: 'u1', novel_id: 'a', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1, queued_at: 1 },
+        { user_id: 'u1', novel_id: 'b', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1, queued_at: 2 },
+      ]);
+      await Sync.flushOfflineQueue();
+    }
+    return { label: badge.label.textContent, toasts, queueLeft: S.getOfflineProgressQueue().length };
+  },
+
+  // A hung progress POST must be aborted by the timeout (fake timers: the 15 s timer is fired by hand).
+  async 'progress-timeout'() {
+    const mode = process.argv[3]; // live | queue | reconcile
+    const timers = [];
+    let seq = 0;
+    const signals = [];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']], {
+      setTimeout: (fn, ms) => { const id = ++seq; timers.push({ id, fn, ms }); return id; },
+      clearTimeout: (id) => { const i = timers.findIndex(t => t.id === id); if (i >= 0) timers.splice(i, 1); },
+    });
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    let progressOpts = null;
+    ctx.fetch = (url, opts) => {
+      if (String(url).includes('/api/sync/state')) {
+        return Promise.resolve(jsonRes({ progress: [], novels: [{ id: 'n' }] }));
+      }
+      progressOpts = opts;
+      signals.push(opts && opts.signal);
+      return new Promise((_, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    };
+    const fire = () => { const t = timers.find(x => x.ms === 15000); if (t) t.fn(); return !!t; };
+    let result = {};
+    if (mode === 'live') {
+      Sync._syncSeq = 1;
+      Sync.lastPendingProgress = { user_id: 'u1', novel_id: 'n', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, seq: 1, client_ts: 1 };
+      Sync.flushPendingSync();
+      await tick(5);
+      const fired = fire();
+      await tick(10);
+      result = { fired, keepalive: !!(progressOpts && progressOpts.keepalive), queued: S.getOfflineProgressQueue().length };
+    } else if (mode === 'queue') {
+      S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1, queued_at: 1 }]);
+      const p = Sync.flushOfflineQueue();
+      await tick(5);
+      const fired = fire();
+      await p;
+      result = { fired, queued: S.getOfflineProgressQueue().length, tries: (S.getOfflineProgressQueue()[0] || {}).tries || 0, flagAfter: !!Sync._flushingQueue };
+    } else {
+      S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: 9000000 }, 'u1');
+      const p = Sync.reconcileProgress([{ id: 'n' }]);
+      await tick(5);
+      const fired = fire();
+      const r = await p;
+      result = { fired, pushed: r.pushed, localSavedAt: S.getLocalProgress('n', 'u1').savedAt };
+    }
+    result.signalPassed = signals.length > 0 && signals.every(sg => sg && typeof sg.aborted === 'boolean');
+    result.aborted = signals.length > 0 && signals.every(sg => sg && sg.aborted === true);
+    return result;
+  },
+
+  // A queued save the server answers with an error is dropped after 8 strikes; network errors never count.
+  async 'queue-strikes'() {
+    const mode = process.argv[3]; // error | network | missing
+    const warns = [];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']]);
+    ctx.console = { log() {}, warn: (...a) => warns.push(a.map(String).join(' ')), error() {} };
+    ctx.fetch = async () => {
+      if (mode === 'network') throw new TypeError('Failed to fetch');
+      if (mode === 'missing') return { ok: false, status: 404, json: async () => ({ missing: true }) };
+      return { ok: false, status: 500, json: async () => ({ error: 'nope' }) };
+    };
+    const S = ctx.Storage;
+    const Sync = ctx.SyncService;
+    S.setOfflineProgressQueue([{ user_id: 'u1', novel_id: 'n', chapter_id: 'c1', paragraph_index: 1, scroll_percent: 1, client_ts: 1, queued_at: 1 }]);
+    const left = [];
+    const tries = [];
+    for (let i = 0; i < 10; i++) {
+      await Sync.flushOfflineQueue();
+      const q = S.getOfflineProgressQueue();
+      left.push(q.length);
+      tries.push(q.length ? (q[0].tries || 0) : null);
+    }
+    return { left, tries, warned: warns.some(w => w.includes('n') && w.includes('500')) };
+  },
+
+  // The pause timeout must not resume the loop while the chapter-end handler is still waiting.
+  async 'autoscroll-advance'() {
+    let callbackCalls = 0;
+    const release = deferred();
+    const timers = [];
+    const ctx = makeContext([['autoscroll.js', 'AutoScroll']], {
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearTimeout() {},
+      innerHeight: 100, scrollY: 1000,
+    });
+    ctx.document.documentElement = { scrollHeight: 1000 };
+    ctx.scrollBy = () => {};
+    const A = ctx.AutoScroll;
+    A.onChapterEndCallback = async () => { callbackCalls++; await release.promise; return { id: 'next' }; };
+    A.isActive = true; A.isPaused = false; A.speed = 30;
+    A.hidePill = () => {}; A.updatePillUI = () => {};
+    const listeners = {};
+    ctx.addEventListener = (ev, fn) => { listeners[ev] = fn; };
+    A.bindEvents();
+    listeners.wheel({});                        // user scroll: pauses and arms the 2.2s resume timer
+    A.isPaused = false;                         // (e.g. a menu closed) the loop runs again and hits the bottom
+    A.loop();
+    timers.find(t => t.ms === 800).fn();        // chapter-end handler now waits on the callback
+    await tick(0);
+    timers.find(t => t.ms === 2200).fn();       // the pause timer fires while the handler is still waiting
+    const callsDuringWait = callbackCalls;
+    const scheduledAfterResume = timers.filter(t => t.ms === 800).length;
+    const pausedDuring = A.isPaused;
+    release.resolve();
+    await tick(5);
+    return { callsDuringWait, scheduledAfterResume, pausedDuring, callsAfter: callbackCalls, advancingAfter: !!A._advancing };
+  },
+};
+
+(async () => {
+  if (!scenarios[scenario]) { console.error('unknown scenario ' + scenario); process.exit(2); }
+  const out = await scenarios[scenario]();
+  process.stdout.write(JSON.stringify(out) + '\n');
+  process.exit(0);
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });

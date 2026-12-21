@@ -17,9 +17,10 @@ import os
 import re
 
 try:
-    from tools import textexpand
+    from tools import textexpand, speechclean
 except ImportError:    # run from inside tools/ (the PC server does)
     import textexpand
+    import speechclean
 
 VERSION = "p8"  # part of the audio cache key: bump when a rule changes so old audio is redone
 
@@ -76,6 +77,18 @@ STUDIO = {
     ("bow", "bough"): "bough",
 }
 
+# espeak says "wynd" like the weather, so the turning kind of wind needs another spelling (checked
+# 2026-12-21). Any decision not listed is spoken as written.
+KOKORO = {"wynd": "wined", "wynds": "wines"}
+
+# The second sense of a few more words, all spellings checked against Kokoro's own phonemes.
+TEAR_IN = re.compile(r"^(?:fabric|cloth|shirt|robe|dress|sleeve|canvas|paper|page|reality|space|veil|wall|"
+                     r"tent|sail|seam|armou?r)$")
+BOWERS = {"disciples", "servants", "soldiers", "guards", "knights", "maids", "people", "crowd", "elders",
+          "they", "all", "we", "i", "everyone", "he", "she"}
+PATHS = {"path", "road", "river", "trail", "stream", "stair", "stairs", "staircase", "corridor", "track",
+         "street", "tunnel"}
+
 def _fix_sentence(sentence, in_quote, mode="kokoro", log=None):
     toks = re.findall(r"[A-Za-z']+|[^A-Za-z']+", sentence)
     words = [(i, t) for i, t in enumerate(toks) if re.match(r"[A-Za-z']", t)]
@@ -85,6 +98,7 @@ def _fix_sentence(sentence, in_quote, mode="kokoro", log=None):
         prev2 = words[n - 2][1].lower() if n > 1 else ""
         nxt = words[n + 1][1].lower() if n + 1 < len(words) else ""
         new = None
+        words_after = [x[1] for x in words[n + 1:n + 4]]
         habitual = bool(HABITUAL_RE.search(" ".join(x[1] for x in words[n + 1:n + 5])))
         if w == "lead":
             if nxt in METAL_NEXT or (prev in METAL_PREV and nxt not in NOT_METAL_NEXT
@@ -114,6 +128,31 @@ def _fix_sentence(sentence, in_quote, mode="kokoro", log=None):
                                                         "stab", "bullet", "knife", "head", "flesh",
                                                         "fresh", "mortal", "chest", "the"}:
                 new = "wownd"
+        elif w == "winds":
+            if prev in PATHS or (prev in {"it", "which", "that"} and nxt in {"through", "along", "up", "down"}):
+                new = "wynds"
+        elif w == "tear" or w == "tears":
+            after = [x.lower() for x in words_after[:3]]
+            if (nxt == "in" and any(TEAR_IN.match(x) for x in after[1:])) or (prev == "and" and prev2 == "wear"):
+                new = "tair" if w == "tear" else "tairs"
+        elif w == "live":
+            if (prev in {"is", "are", "was", "were", "still", "go", "goes", "went", "going", "broadcast"}
+                    and (nxt == "" or (nxt == "on" and words_after[1:2] and words_after[1].lower() in
+                                       {"air", "television", "tv", "stream", "camera"}))):
+                new = "lyve"
+        elif w == "row" or w == "rows":
+            if (prev in {"terrible", "blazing", "huge", "awful", "fierce", "furious"} and nxt != "of") or (
+                    prev == "a" and prev2 in {"had", "have", "having"} and nxt in {"with", "about", "over"}):
+                new = "rao"
+        elif w == "sow":
+            if prev2 in {"", "the", "a"} and prev in {"the", "a", "old", "fat", "pregnant", "wild"}:
+                new = "sau"
+        elif w == "refuse":
+            if prev == "of" or nxt in {"heap", "heaps", "pile", "piles", "bin", "collector"}:
+                new = "reffuse"
+        elif w == "bows":
+            if prev in {"he", "she"} and nxt not in {"and", "of"}:
+                new = "boughs"
         elif w == "wind":
             if prev not in DETS | {"cold", "icy", "strong", "north", "south", "east", "west",
                                    "warm", "gentle", "fierce", "the", "of", "solar", "high",
@@ -131,9 +170,10 @@ def _fix_sentence(sentence, in_quote, mode="kokoro", log=None):
             if nxt in BASS_FISH_NEXT or prev in BASS_FISH_PREV:
                 new = "bas"
         elif w == "bow":
-            if nxt in {"down", "low", "deeply", "slightly", "before", "respectfully", "politely",
-                       "out", "his", "her", "their", "my", "your"} or prev in MODALS | {"deep",
-                                                                                      "low", "slight"}:
+            of_ship = nxt == "of" and any(x.lower() in {"ship", "boat", "vessel"} for x in words_after[1:3])
+            if of_ship or nxt in {"down", "low", "deeply", "slightly", "before", "respectfully", "politely",
+                                  "out", "his", "her", "their", "my", "your"} or prev in MODALS | {"deep",
+                                  "low", "slight"} or (prev in BOWERS and nxt in {"", "to"}):
                 new = "bough"
         if mode == "studio":
             out = STUDIO.get((w, new))
@@ -142,7 +182,7 @@ def _fix_sentence(sentence, in_quote, mode="kokoro", log=None):
         elif mode == "cmu":
             out = CMU.get(new) if new else None
         else:
-            out = new
+            out = KOKORO.get(new, new)
         if out:
             if mode != "cmu":
                 out = _cap(t, out)
@@ -211,7 +251,7 @@ def fix(text, cmu=False, mode=None, log=None):
     if mode != "cmu":
         # Numbers, abbreviations and symbols as words ("$5", "Henry VIII", "1847", "Dr."): espeak
         # reads these backwards or spells them out (tools/textexpand.py has the measured list).
-        text = textexpand.expand(text, mode)
+        text = textexpand.expand(speechclean.cv_resume(text), mode)
     out = []
     in_quote = False
     for part in re.split(r'(["“”])', text):

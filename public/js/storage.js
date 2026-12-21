@@ -233,6 +233,8 @@ const Storage = {
       const q = this.getOfflineProgressQueue();
       const existingIdx = q.findIndex(item => item.novel_id === record.novel_id);
       if (existingIdx >= 0) {
+        // An older failed save must not replace a newer queued one
+        if ((q[existingIdx].client_ts || 0) > (record.client_ts || 0)) return;
         q[existingIdx] = { ...record, queued_at: Date.now() };
       } else {
         q.push({ ...record, queued_at: Date.now() });
@@ -246,7 +248,8 @@ const Storage = {
   getOfflineProgressQueue() {
     try {
       const val = localStorage.getItem(this.OFFLINE_QUEUE_KEY) || localStorage.getItem(this.LEGACY_OFFLINE_QUEUE_KEY);
-      return val ? JSON.parse(val) : [];
+      const parsed = val ? JSON.parse(val) : [];
+      return Array.isArray(parsed) ? parsed : []; // a corrupt value must not break callers' .findIndex/.length
     } catch {
       return [];
     }

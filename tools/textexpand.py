@@ -233,14 +233,22 @@ _DECIMAL = re.compile(r"(?<![\w.])(\d+)\.(\d+)\b")
 _PLAIN_NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?![\d,])|(?<![\w.,])\d+(?![\w]|[.,]\d)")
 
 
+# Numbers of 13 digits or more are left as digits. The length is checked before int(): Python 3.11+
+# refuses int() on a run of more than 4300 digits, which failed the whole paragraph, and a long
+# decimal's whole part used to be spelled into a wall of "billion".
+def _small(digits):
+    return len(digits) <= 12
+
+
 def _plain_number(m):
-    n = int(m.group(0).replace(",", ""))
-    return words(n) if n < 10 ** 12 else m.group(0)
+    digits = m.group(0).replace(",", "")
+    return words(int(digits)) if _small(digits) else m.group(0)
 
 
 def spell_numbers(t):
-    t = _ORDINAL_NUM.sub(lambda m: ordinal_words(int(m.group(1))) if int(m.group(1)) < 10 ** 12 else m.group(0), t)
-    t = _DECIMAL.sub(lambda m: words(int(m.group(1))) + " point " + " ".join(_ONES[int(c)] for c in m.group(2)), t)
+    t = _ORDINAL_NUM.sub(lambda m: ordinal_words(int(m.group(1))) if _small(m.group(1)) else m.group(0), t)
+    t = _DECIMAL.sub(lambda m: (words(int(m.group(1))) + " point " + " ".join(_ONES[int(c)] for c in m.group(2)))
+                     if _small(m.group(1)) else m.group(0), t)
     return _PLAIN_NUM.sub(_plain_number, t)
 
 

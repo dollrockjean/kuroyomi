@@ -82,7 +82,7 @@ class ServerWaitsForASlot(unittest.TestCase):
 
 class PhoneTreatsBusyAsBusy(unittest.TestCase):
     def test_busy_answers_are_retried_and_do_not_mark_the_pc_down(self):
-        self.assertIn("res.status === 503 || res.status === 429) && busyTries < this.KOKORO_BUSY_RETRIES", TTS)
+        self.assertIn("res.status === 503 || res.status === 429) && !outOfTime && busyTries < this.KOKORO_BUSY_RETRIES", TTS)
         self.assertIn("if (err && err.busy) {", TTS)
 
     def test_relay_requests_are_capped(self):

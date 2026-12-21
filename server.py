@@ -1,5 +1,7 @@
 import http.server
 import socketserver
+import socket
+import math
 import os
 import io
 import json
@@ -77,6 +79,10 @@ def normalize_text_for_narration(text: str) -> str:
     # 3. Unwrap decorated names/titles: <<Herald>>, <Herald>, «Herald», ‹Herald›, 〈Herald〉
     clean = re.sub(r"<{1,3}\s*([^<>\n]{1,120}?)\s*>{1,3}", r" \1 ", clean)
     clean = re.sub(r"[«‹〈]\s*([^«»‹›〈〉\n]{1,120}?)\s*[»›〉]", r" \1 ", clean)
+    # 3a. Sound-only cues become a pause, characters no English voice can say are dropped, stretched
+    # sounds are made sayable, and a CV "resume" is spelled so it is said that way (speechclean.py).
+    clean = _speechclean.drop_unsayable(_speechclean.sound_cues(clean))
+    clean = _speechclean.cv_resume(_speechclean.unstretch(clean))
     # 4. Convert evolution / transition arrows like >> or -> or ==> into natural spoken pauses
     clean = re.sub(r">>+|—>|->|==>|=>|→|⇒", " — evolving to — ", clean)
     # 5. Convert double colons into single colon
@@ -265,8 +271,90 @@ def asset_version():
     return version
 
 
+# A short memory of a PC that is registered but does not answer at all (connection refused, tunnel or
+# DNS error, no bytes in a plain Kokoro timeout). Without it every paragraph and every look-ahead ask
+# waits the whole timeout again. Never set by an HTTP answer from a live PC (503 "Studio resting") or
+# by a slow Studio line. Cleared by any audio answer and by a fresh announcement from the PC.
+KOKORO_DOWN_SECONDS = 45
+_KOKORO_DOWN = {}
+
+
+def kokoro_mark_down(user_id):
+    if user_id:
+        with _KOKORO_LOCK:
+            _KOKORO_DOWN[user_id] = time.time() + KOKORO_DOWN_SECONDS
+
+
+KOKORO_EVIDENCE_SECONDS = 60
+_KOKORO_TIMEOUTS = {}  # user -> when the first lone timeout happened
+_KOKORO_ALIVE = {}     # user -> when the PC last gave any real HTTP answer
+
+
+def kokoro_clear_down(user_id):
+    if user_id:
+        with _KOKORO_LOCK:
+            _KOKORO_DOWN.pop(user_id, None)
+            _KOKORO_TIMEOUTS.pop(user_id, None)
+
+
+def kokoro_note_alive(user_id):
+    """The PC itself gave an HTTP answer (even "resting"): no timeout may count against it for a while."""
+    if user_id:
+        with _KOKORO_LOCK:
+            _KOKORO_ALIVE[user_id] = time.time()
+            _KOKORO_TIMEOUTS.pop(user_id, None)
+
+
+def kokoro_note_timeout(user_id):
+    """A timeout alone proves little (a PC busy with queued look-ahead lines is slow, not dead). The
+    second one within KOKORO_EVIDENCE_SECONDS, with no HTTP answer in between, marks the PC down."""
+    if not user_id:
+        return
+    now = time.time()
+    with _KOKORO_LOCK:
+        if now - _KOKORO_ALIVE.get(user_id, 0) < KOKORO_EVIDENCE_SECONDS:
+            return
+        first = _KOKORO_TIMEOUTS.get(user_id)
+        if first is not None and now - first < KOKORO_EVIDENCE_SECONDS:
+            _KOKORO_DOWN[user_id] = now + KOKORO_DOWN_SECONDS
+            _KOKORO_TIMEOUTS.pop(user_id, None)
+        else:
+            _KOKORO_TIMEOUTS[user_id] = now
+
+
+def kokoro_down_recently(user_id):
+    if not user_id:
+        return False
+    with _KOKORO_LOCK:
+        until = _KOKORO_DOWN.get(user_id)
+        if until is None:
+            return False
+        if time.time() >= until:
+            _KOKORO_DOWN.pop(user_id, None)
+            return False
+        return True
+
+
+def kokoro_failure_kind(exc, voice, timeout):
+    """What a failed ask says: "alive" (the PC answered over HTTP), "dead" (connection refused, DNS or
+    tunnel error), "timeout" (no bytes in a plain Kokoro ask; weak evidence) or "ignore"."""
+    import urllib.error as _ue
+    if isinstance(exc, _ue.HTTPError):
+        # 503 is the PC saying "resting/busy"; only the tunnel's own "nothing behind me" codes are dead.
+        return "dead" if exc.code in (502, 504, 521, 522, 523, 524, 530) else "alive"
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, (socket.timeout, TimeoutError)) or isinstance(reason, (socket.timeout, TimeoutError)):
+        # A slow Studio line, or a short budget cut off by the line deadline, proves nothing.
+        if timeout >= 15 and not str(voice or "").startswith("vs_"):
+            return "timeout"
+        return "ignore"
+    return "dead" if isinstance(exc, (_ue.URLError, OSError)) else "ignore"
+
+
 def kokoro_set(user_id, info):
     with _KOKORO_LOCK:
+        _KOKORO_DOWN.pop(user_id, None)  # a fresh announcement means the PC is back
+        _KOKORO_TIMEOUTS.pop(user_id, None)
         if not info or not info.get("url"):
             _KOKORO_ENGINES.pop(user_id, None)
             return
@@ -288,12 +376,23 @@ def kokoro_get(user_id):
     if age > KOKORO_STALE_SECONDS:
         return None
     info["age_seconds"] = round(age, 1)
+    info["_user"] = user_id
     return info
 
 
 def kokoro_request_key(info):
     """The key to present to the PC: the one it announced, or KOKORO_KEY when it announced none."""
     return ((info or {}).get("token") or "").strip() or KOKORO_KEY
+
+
+def looks_like_audio(data):
+    """True for an MP3 (ID3 tag or frame sync), WAV, Ogg or FLAC body of a sensible size."""
+    if not data or len(data) < 200:
+        return False
+    head = bytes(data[:4])
+    if head[:3] == b"ID3" or head in (b"RIFF", b"OggS", b"fLaC"):
+        return True
+    return head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
 
 
 def fetch_kokoro_audio(info, text, voice, timeout=20):
@@ -310,25 +409,66 @@ def fetch_kokoro_audio(info, text, voice, timeout=20):
             if r.status != 200:
                 return None
             data = r.read()
-        return data if data[:1] else None
+        if not looks_like_audio(data):
+            # A sign-in or error page answered with 200 must not go out (and be stored) as the voice.
+            print(f"[TTS] PC voice answered with something that is not audio ({len(data or b'')} bytes)")
+            return None
+        kokoro_clear_down(info.get("_user"))
+        kokoro_note_alive(info.get("_user"))
+        return data
     except Exception as exc:  # noqa: BLE001 - any failure means fall back to Edge
         print(f"[TTS] PC voice unreachable ({type(exc).__name__}): {exc}")
+        try:
+            kind = kokoro_failure_kind(exc, voice, timeout)
+            if kind == "alive":
+                kokoro_note_alive(info.get("_user"))
+            elif kind == "dead":
+                kokoro_mark_down(info.get("_user"))
+            elif kind == "timeout":
+                kokoro_note_timeout(info.get("_user"))
+        except Exception:  # noqa: BLE001 - the memory must never break the fallback
+            pass
         return None
 
 
-def fetch_kokoro_audio_retry(info, text, voice, timeout=20):
+def fetch_kokoro_audio_retry(info, text, voice, timeout=20, deadline=None):
     """fetch_kokoro_audio, asked once more when the PC answered a failure quickly (a blip, or a line
     it choked on): one bad answer must not send the paragraph to the cloud voice. A slow failure
-    (a timeout) is not asked again, the listener has already waited long enough."""
+    (a timeout) is not asked again, the listener has already waited long enough.
+
+    deadline (a time.time() value) caps the whole thing: no ask is started, or allowed to run, past
+    it, so the answer always reaches the phone before the phone stops waiting for it."""
+    def budget():
+        if deadline is None:
+            return timeout
+        return min(timeout, deadline - time.time())
+
     started = time.time()
-    data = fetch_kokoro_audio(info, text, voice, timeout=timeout)
-    if data is None and time.time() - started < PC_QUICK_FAIL_SECONDS:
+    if budget() < PC_MIN_ASK_SECONDS:
+        return None
+    data = fetch_kokoro_audio(info, text, voice, timeout=budget())
+    if data is None and time.time() - started < PC_QUICK_FAIL_SECONDS \
+            and not kokoro_down_recently(info.get("_user")):
         time.sleep(0.4)
-        data = fetch_kokoro_audio(info, text, voice, timeout=timeout)
+        if budget() < PC_MIN_ASK_SECONDS:
+            return None
+        data = fetch_kokoro_audio(info, text, voice, timeout=budget())
     return data
 
 
 PC_QUICK_FAIL_SECONDS = 8
+PC_MIN_ASK_SECONDS = 3
+# The phone gives a Studio line 50 s (STUDIO_RELAY_TIMEOUT_MS in tts.js). Studio (45 s), its quick
+# retry and the Kokoro stand-in (20 s) used to add up to 65 s or more, so the phone had already given
+# up - and marked the whole PC voice down - by the time the stand-in line was ready. Everything the
+# server tries for one Studio line now fits inside this, with room for the trip back.
+STUDIO_LINE_BUDGET_SECONDS = 46
+# The same for a plain Kokoro line: PC ask, retry and Edge all fit inside what the phone waits (32 s).
+KOKORO_LINE_BUDGET_SECONDS = 26
+# Studio's first ask is capped below the whole budget so the Kokoro stand-in keeps a real chance, and
+# the Edge fallback gets only what is left of the same deadline (answer a quick 503 under the minimum).
+STUDIO_FIRST_ASK_SECONDS = 38
+EDGE_MIN_ASK_SECONDS = 5
 
 
 def silence_wav(seconds=0.6, rate=16000):
@@ -371,20 +511,62 @@ def prune_tts_cache():
     try:
         entries = []
         total = 0
+        now = time.time()
         for name in os.listdir(TTS_CACHE_DIR):
             path = os.path.join(TTS_CACHE_DIR, name)
-            st = os.stat(path)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue  # removed by another thread a moment ago
+            if ".tmp" in name:
+                # a write still going on is left alone; one left over from a crash goes
+                if now - st.st_mtime > 3600:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                continue
             entries.append((st.st_mtime, st.st_size, path))
             total += st.st_size
         if total <= _TTS_CACHE_MAX_BYTES:
             return
         for _, size, path in sorted(entries):
-            os.remove(path)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             total -= size
             if total <= _TTS_CACHE_TARGET_BYTES:
                 break
     except OSError:
         pass
+
+def _read_tts_cache(path):
+    """The cached audio, or None (missing, empty, or removed by the pruner a moment ago)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        return data or None
+    except OSError:
+        return None
+
+
+def _write_tts_cache(path, data):
+    """Write to a temporary name and rename into place, so a reader never sees half a file and a
+    crash mid-write never leaves a cut-off clip that is served forever."""
+    tmp = "%s.tmp%d" % (path, threading.get_ident())
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        _note_tts_cache_write()
+    except OSError as exc:
+        print(f"[TTS] could not store audio in the cache ({type(exc).__name__}): {exc}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
 
 def _note_tts_cache_write():
     global _tts_cache_writes
@@ -450,7 +632,26 @@ def english_only_voice(voice):
 print(f"[TTS] English-only narration: {'on' if FORCE_ENGLISH_NARRATION else 'off'}")
 
 
-def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz"):
+class _TtsSlot:
+    """A place in the Edge concurrency limit. With a deadline, waiting for a place never outlasts it:
+    raises TimeoutError instead, so a busy queue cannot hold a line past what the phone will wait."""
+    def __init__(self, deadline=None):
+        self.deadline = deadline
+
+    def __enter__(self):
+        if self.deadline is None:
+            TTS_CONCURRENCY_SEMAPHORE.acquire()
+        elif not TTS_CONCURRENCY_SEMAPHORE.acquire(timeout=max(0.0, self.deadline - time.time())):
+            raise TimeoutError("no free Edge slot before the deadline")
+        return self
+
+    def __exit__(self, *exc):
+        TTS_CONCURRENCY_SEMAPHORE.release()
+        return False
+
+
+def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz", deadline=None):
+    """deadline (a time.time() value) caps the Edge render and its retry so the answer is back in time."""
     clean_text = normalize_text_for_narration(text)
     if not clean_text:
         return None
@@ -470,9 +671,12 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
     cache_key = hashlib.sha256(
         f"{voice}_{norm_rate}_{norm_pitch}_{clean_text}".encode('utf-8')).hexdigest()
     cache_file = os.path.join(TTS_CACHE_DIR, f"{cache_key}.mp3")
-    if os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:
-        with open(cache_file, "rb") as f:
-            return f.read()
+    cached = _read_tts_cache(cache_file)
+    if cached:
+        return cached
+    timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
+    if deadline is not None:
+        timeout_sec = max(0.5, min(timeout_sec, deadline - time.time()))
 
     # Deduplicate concurrent requests for the exact same paragraph to prevent duplicate WebSockets
     wait_event = None
@@ -481,14 +685,21 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
             wait_event = _IN_FLIGHT_TTS[cache_key]
         else:
             wait_event = None
-            _IN_FLIGHT_TTS[cache_key] = threading.Event()
+            my_entry = threading.Event()
+            my_entry.result = None
+            _IN_FLIGHT_TTS[cache_key] = my_entry
 
     if wait_event is not None:
-        wait_event.wait(timeout=25.0)
-        if os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:
-            with open(cache_file, "rb") as f:
-                return f.read()
-        return None
+        # Wait as long as the first try may take (it used to give up after 25 s while the render it
+        # waited on was allowed up to 90 s, and the request failed for nothing).
+        # With a deadline the wait ends at the deadline (no extra 5 s on top of it).
+        if deadline is not None:
+            wait_event.wait(timeout=max(0.0, deadline - time.time()))
+        else:
+            wait_event.wait(timeout=timeout_sec + 5.0)
+        # The first request hands over what it got on the entry: a plain-pitch retry is not cached
+        # under the pitched key, so the cache alone would leave the waiter with nothing.
+        return _read_tts_cache(cache_file) or getattr(wait_event, "result", None)
 
     try:
         import edge_tts
@@ -511,25 +722,28 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
                     return b"".join(results)
             return await _synth_single(clean_text, v, r, p)
 
-        timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
-        with TTS_CONCURRENCY_SEMAPHORE:
+        with _TtsSlot(deadline):
             data = asyncio.run(asyncio.wait_for(_run(voice, norm_rate, norm_pitch), timeout=timeout_sec))
             if data and len(data) > 100:
-                with open(cache_file, "wb") as f:
-                    f.write(data)
-                _note_tts_cache_write()
+                _write_tts_cache(cache_file, data)
+                my_entry.result = data
                 return data
     except Exception as e:
         print(f"[TTS] Neural TTS synthesis error ({type(e).__name__}) for voice='{voice}' rate='{norm_rate}' pitch='{norm_pitch}': {e}")
         try:
             time.sleep(0.3)
-            with TTS_CONCURRENCY_SEMAPHORE:
-                timeout_sec = max(35.0, min(90.0, 15.0 + len(clean_text) * 0.08))
+            if deadline is not None:
+                timeout_sec = min(timeout_sec, deadline - time.time())
+                if timeout_sec < EDGE_MIN_ASK_SECONDS:
+                    return None
+            with _TtsSlot(deadline):
                 data = asyncio.run(asyncio.wait_for(_run(voice, "+0%", "+0Hz"), timeout=timeout_sec))
                 if data and len(data) > 100:
-                    with open(cache_file, "wb") as f:
-                        f.write(data)
-                    _note_tts_cache_write()
+                    # The retry is at the plain rate and pitch: only store it where that is what was asked
+                    # for, or every later request at this pitch gets the plain one from the cache.
+                    if norm_rate == "+0%" and norm_pitch == "+0Hz":
+                        _write_tts_cache(cache_file, data)
+                    my_entry.result = data
                     return data
         except Exception as retry_err:
             print(f"[TTS] Retry failed ({type(retry_err).__name__}) for voice='{voice}': {retry_err}")
@@ -541,7 +755,37 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz")
 
     return None
 
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("number out of range")
+    return value
+
+
+def _no_constants(name):
+    raise ValueError("NaN and Infinity are not JSON")
+
+
+def parse_json_body(raw):
+    """Decode a request body to a dict. Bad UTF-8, bad JSON, NaN/Infinity (Python's json accepts them, the browser
+    cannot read them back) and anything that is not an object all become {} so the route answers 400, not a crash."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else (raw or "")
+        body = json.loads(text, parse_float=_finite_float, parse_constant=_no_constants) if text else {}
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
+    # Without a socket timeout a client that sends fewer body bytes than its Content-Length says (a phone that loses
+    # signal mid-save) pins a worker thread forever; enough of those and the server stops answering. This limits each
+    # single wait on the socket, not the whole request, so a slow but moving upload is not cut off.
+    timeout = 120
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
@@ -628,7 +872,20 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
     def deny(self):
         self.send_json({"error": "This device is not linked to that account. Reload the app to re-link it, then try again."}, status=401)
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except CLIENT_GONE as exc:
+            # The phone hung up (it aborts at its own timeout) before or while the answer went out.
+            print(f"[http] client went away ({type(exc).__name__})")
+            self.close_connection = True
+
     def server_error(self, where):
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            # Nobody is left to tell; a 500 write would only raise the same error again.
+            print(f"[http] client went away during {where} ({type(sys.exc_info()[1]).__name__})")
+            self.close_connection = True
+            return
         traceback.print_exc()
         self.send_json({"error": f"Something went wrong on the server ({where}). Please try again."}, status=500)
 
@@ -988,33 +1245,53 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             audio_data = None
             engine_used = "edge"
             fallback_reason = ""
+            line_deadline = None
             if query.get("engine", [""])[0] == "kokoro":
                 wanted_by = query.get("user_id", [""])[0]
                 info = kokoro_get(wanted_by)
+                recently_down = bool(info) and kokoro_down_recently(wanted_by)
+                if recently_down:
+                    info = None  # it just failed to answer: straight to Edge, no new wait
                 if info:
                     kvoice = query.get("kvoice", [voice])[0]
+                    studio = kvoice.startswith("vs_")
+                    line_deadline = time.time() + (STUDIO_LINE_BUDGET_SECONDS if studio else KOKORO_LINE_BUDGET_SECONDS)
                     # Studio renders slower than Kokoro (and ~25 s for its first line after a restart).
                     audio_data = fetch_kokoro_audio_retry(info, text, kvoice,
-                                                          timeout=45 if kvoice.startswith("vs_") else 20)
+                                                          timeout=STUDIO_FIRST_ASK_SECONDS if studio else 20,
+                                                          deadline=line_deadline)
                     if audio_data:
                         engine_used = "kokoro"
-                    elif kvoice.startswith("vs_"):
+                    elif studio and not kokoro_down_recently(wanted_by):
                         # The new voice (VoiceStudio) is down but the PC may be up: use Kokoro for
                         # this paragraph. Labelled so the app does not store it under the new voice's key.
-                        audio_data = fetch_kokoro_audio_retry(info, text, "am_michael")
+                        audio_data = fetch_kokoro_audio_retry(info, text, "am_michael",
+                                                              deadline=line_deadline)
                         if audio_data:
                             engine_used = "kokoro-fallback"
                 if engine_used == "kokoro-fallback":
                     fallback_reason = "new voice down, Kokoro used"
                 elif engine_used != "kokoro":
-                    fallback_reason = "PC did not answer" if info else "no PC"
+                    fallback_reason = ("PC did not answer (recently down)" if recently_down
+                                       else "PC did not answer" if info else "no PC")
                 kokoro_note(wanted_by, "paragraph asked for the PC",
                             answer=("kokoro" if engine_used == "kokoro" else fallback_reason))
+            edge_skipped = False
             if audio_data is None:
-                audio_data = synthesize_speech(text, voice, rate, pitch)
+                if line_deadline is not None and line_deadline - time.time() < EDGE_MIN_ASK_SECONDS:
+                    # Too little time left for Edge: answer now ("busy" to the phone) rather than
+                    # let it give up at 50 s and mark the whole PC voice down.
+                    edge_skipped = True
+                else:
+                    audio_data = synthesize_speech(text, voice, rate, pitch, deadline=line_deadline)
             conn.close()
             if not audio_data:
-                self.send_json({"error": "Neural TTS unavailable"}, status=503)
+                self.send_json({"error": "Neural TTS temporarily busy" if edge_skipped else "Neural TTS unavailable"},
+                               status=503,
+                               # Out of time: the phone must not retry (each retry re-runs the whole Studio chain).
+                               extra_headers={"X-BYoB-Out-Of-Time": "1",
+                                              "Access-Control-Expose-Headers": "X-BYoB-Out-Of-Time"}
+                               if edge_skipped else None)
                 return
             self._tts_engine_used = engine_used
             # Never cache an Edge fallback under a ?engine=kokoro URL: Safari would replay Edge for 24h
@@ -1213,11 +1490,12 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"error": "Request body too large"}, status=413)
             return
 
-        post_data = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
         try:
-            body = json.loads(post_data) if post_data else {}
-        except Exception:
-            body = {}
+            post_data = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        except (socket.timeout, OSError):
+            self.close_connection = True
+            return  # the client stopped sending; nobody is left to answer
+        body = parse_json_body(post_data)
         if not isinstance(body, dict):
             body = {}
 
@@ -1440,8 +1718,45 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 client_id = None
             # Devices stamp each save with the time it was made (ms). Using that time, not arrival time, means a save
             # queued offline on the phone cannot overwrite a newer place saved meanwhile on the computer.
-            if client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < (now + 120) * 1000:
+            future_limit_ms = (now + 120) * 1000
+            # Clock skew: a device that sends its own clock at send time (client_now, ms) lets us shift the save's
+            # stamp into server time (server_now - client_now), so a fast or slow clock cannot beat a real newer save,
+            # and a queued old save keeps its true age. Old clients send none and behave as before. Junk is ignored.
+            skew_ms = None
+            try:
+                client_now = float(body["client_now"]) if body.get("client_now") is not None else None
+            except (TypeError, ValueError):
+                client_now = None
+            if (client_now is not None and client_now == client_now and abs(client_now) != float("inf")
+                    and abs(now * 1000 - client_now) < 400 * 86400 * 1000):
+                skew_ms = now * 1000 - client_now
+            refuse_if_row = False
+            if client_ts is not None and skew_ms is not None and client_ts == client_ts and abs(client_ts) != float("inf"):
+                # client_ts stays as the device's own stamp (it only orders that device's saves); updated_at is server time
+                adjusted = client_ts + skew_ms
+                if (now - 45 * 86400) * 1000 < adjusted <= now * 1000:
+                    now = adjusted / 1000.0
+                else:
+                    # Over 45 days old, or stamped after its own send time (clock corrected while offline): its true
+                    # age is unknown, so arrival time would beat newer saves from other devices. It may fill an empty
+                    # slot, but never replaces a stored place.
+                    refuse_if_row = True
+            elif client_ts is not None and (now - 45 * 86400) * 1000 < client_ts < future_limit_ms:
                 now = client_ts / 1000.0
+            elif client_ts is not None and client_ts >= future_limit_ms:
+                # A stamp from the future (clock a day ahead, junk like 1e300) must not be stored: every later,
+                # correct save from that device would then look older than it and be dropped for good. A clock that
+                # runs behind is fine: its stamps still order that device's own saves.
+                client_id = client_ts = None
+
+            if refuse_if_row:
+                cur.execute("SELECT updated_at FROM reading_progress WHERE user_id = ? AND novel_id = ?", (user_id, novel_id))
+                existing = cur.fetchone()
+                if existing:
+                    print(f"[progress] refused a queued save with an unusable stamp for {novel_id}; kept the stored place")
+                    conn.close()
+                    self.send_json({"success": True, "updated_at": existing[0], "applied": False})
+                    return
 
             cur.execute("""
                 INSERT INTO reading_progress (id, user_id, novel_id, volume_id, chapter_id, paragraph_index, scroll_percent, updated_at, client_id, client_ts)
@@ -1457,8 +1772,10 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                 WHERE (reading_progress.updated_at IS NULL
                        OR excluded.updated_at >= reading_progress.updated_at)
                   AND NOT COALESCE(excluded.client_id = reading_progress.client_id
-                                   AND excluded.client_ts < reading_progress.client_ts, 0)
-            """, (prog_id, user_id, novel_id, volume_id, chapter_id, paragraph_index, scroll_percent, now, client_id, client_ts))
+                                   AND excluded.client_ts < reading_progress.client_ts
+                                   AND reading_progress.client_ts < ?, 0)
+            """, (prog_id, user_id, novel_id, volume_id, chapter_id, paragraph_index, scroll_percent, now, client_id, client_ts,
+                  future_limit_ms))
             applied = cur.rowcount != 0
             if not applied:
                 cur.execute("SELECT updated_at FROM reading_progress WHERE user_id = ? AND novel_id = ?", (user_id, novel_id))
@@ -1945,6 +2262,12 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 self._thread_semaphore.release()
         finally:
             self._waiting_semaphore.release()
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            print(f"[http] client went away ({type(sys.exc_info()[1]).__name__})")
+            return
+        super().handle_error(request, client_address)
 
     def server_bind(self):
         import socket as s
