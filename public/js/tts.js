@@ -3776,7 +3776,7 @@ const TTSEngine = {
       if (titleEl) titleEl.textContent = window.Reader.currentNovel.title || 'BYoB Audiobook';
     }
     if (window.Reader && window.Reader.currentChapter) {
-      if (chEl) chEl.textContent = window.Reader.currentChapter.title || 'Chapter';
+      if (chEl) chEl.textContent = this.openChapterTitle('Chapter');
     }
     if (this.paragraphs && this.paragraphs.length > 0) {
       const pct = Math.round(((this.currentIndex + 1) / this.paragraphs.length) * 100);
@@ -3924,7 +3924,7 @@ const TTSEngine = {
       if (titleEl) titleEl.textContent = window.Reader.currentNovel.title || 'BYoB Audiobook';
     }
     if (window.Reader && window.Reader.currentChapter) {
-      if (chEl) chEl.textContent = window.Reader.currentChapter.title || 'Chapter';
+      if (chEl) chEl.textContent = this.openChapterTitle('Chapter');
     }
 
     if (this.paragraphs && this.paragraphs[this.currentIndex]) {
@@ -4045,11 +4045,18 @@ const TTSEngine = {
     }
   },
 
+  // The open chapter's title as words: titles from book files can hold codes ("Harbor &amp; Bell")
+  openChapterTitle(fallback) {
+    const R = window.Reader;
+    const t = R && R.currentChapter && R.currentChapter.title;
+    return (t && typeof R.plain === 'function' ? R.plain(t) : t) || fallback;
+  },
+
   updateMediaSessionMetadata() {
     if (!('mediaSession' in navigator) || !window.MediaMetadata) return;
     try {
       const novelTitle = (window.Reader && window.Reader.currentNovel && window.Reader.currentNovel.title) || 'BYoB';
-      const chTitle = (window.Reader && window.Reader.currentChapter && window.Reader.currentChapter.title) || 'Audiobook';
+      const chTitle = this.openChapterTitle('Audiobook');
 
       const total = this.paragraphs ? this.paragraphs.length : 0;
       const album = total ? `Paragraph ${Math.min(this.currentIndex + 1, total)} of ${total}` : 'BYoB Audiobook';

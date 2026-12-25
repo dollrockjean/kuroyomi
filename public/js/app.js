@@ -9,6 +9,14 @@ function escapeHtml(str) {
     .replace(/'/g, '&#039;');
 }
 
+// Titles from book files can hold codes ("Harbor &amp; Bell"); this gives the words as they should be read.
+function plainTitle(str) {
+  if (!str || String(str).indexOf('&') < 0) return str || '';
+  const decoder = document.createElement('textarea');
+  decoder.innerHTML = String(str);
+  return decoder.value;
+}
+
 const FALLBACK_COVER = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 260 180'%3E%3Crect width='100%25' height='100%25' fill='%23141414'/%3E%3Crect x='10' y='10' width='240' height='160' rx='4' fill='none' stroke='%23333333' stroke-dasharray='4'/%3E%3Ctext x='50%25' y='50%25' fill='%23888888' font-family='sans-serif' font-size='13' font-weight='600' text-anchor='middle' dy='.3em'%3ENo Cover%3C/text%3E%3C/svg%3E";
 
 window.ReaderSettings = {
@@ -853,7 +861,7 @@ const App = {
         if (Reader.currentChapter && subtitleEl) {
           subtitleEl.style.display = 'block';
           const vTitle = Reader.currentChapter.volume_title || `Volume ${Reader.currentChapter.volume_number || 1}`;
-          subtitleEl.textContent = `${vTitle} · ${Reader.currentChapter.title || ''}`;
+          subtitleEl.textContent = `${vTitle} · ${plainTitle(Reader.currentChapter.title)}`;
         } else if (subtitleEl) {
           subtitleEl.style.display = 'none';
         }
@@ -2515,7 +2523,7 @@ const App = {
     if (!volNum) volNum = 1;
 
     // 2. Determine chapter number and subtitle
-    const rawTitle = (lastRead.chapter_title || '').trim();
+    const rawTitle = plainTitle(lastRead.chapter_title).trim();
     let chNum = null;
     let subtitle = '';
 
@@ -2614,14 +2622,14 @@ const App = {
       }
 
       if (finishSub) {
-        const chTitle = record.finish.chapter_title || 'Chapter';
+        const chTitle = plainTitle(record.finish.chapter_title) || 'Chapter';
         const pIdx = (record.finish.paragraph_index !== undefined) ? record.finish.paragraph_index + 1 : 1;
         finishSub.textContent = `${chTitle} · Para ${pIdx}`;
       }
 
       if (startedSub) {
         if (record.start) {
-          const chTitle = record.start.chapter_title || 'Chapter';
+          const chTitle = plainTitle(record.start.chapter_title) || 'Chapter';
           const pIdx = (record.start.paragraph_index !== undefined) ? record.start.paragraph_index + 1 : 1;
           startedSub.textContent = `${chTitle} · Para ${pIdx}`;
           if (resumeStartBtn) resumeStartBtn.style.display = 'block';
@@ -2797,7 +2805,7 @@ const App = {
 
     items.forEach(n => {
       const coverSrc = this.coverFor(n);
-      let lastReadTag = n.last_chapter_title ? `Last: ${n.last_chapter_title}` : 'Not started';
+      let lastReadTag = n.last_chapter_title ? `Last: ${plainTitle(n.last_chapter_title)}` : 'Not started';
       let readPercent = Math.round(n.progress_overall_percent !== undefined ? n.progress_overall_percent : (n.progress_scroll || 0));
 
       const activeUserId = (window.SyncService && SyncService.currentUserId) || (window.Storage && Storage.getUserId()) || 'guest';
@@ -2812,7 +2820,7 @@ const App = {
             readPercent = Math.round(localProg.scrollPercent);
           }
           if (localProg.chapterTitle) {
-            lastReadTag = `Last: ${localProg.chapterTitle}`;
+            lastReadTag = `Last: ${plainTitle(localProg.chapterTitle)}`;
           }
         }
       }

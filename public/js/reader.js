@@ -12,11 +12,15 @@ const Reader = {
   lastScrollY: 0,
   // Titles come from uploaded files, so they must be escaped before going into innerHTML. Entities already present in
   // a stored title ("Tom &amp; Jerry") are decoded first so they keep displaying the way they always did.
-  esc(text) {
+  plain(text) {
     if (text === null || text === undefined || text === '') return '';
     const decoder = document.createElement('textarea');
     decoder.innerHTML = String(text);
-    return decoder.value
+    return decoder.value;
+  },
+
+  esc(text) {
+    return this.plain(text)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
   },
@@ -43,6 +47,7 @@ const Reader = {
     this.bindScroll();
     this.bindCenterScreenTap();
     this.trackTopBarHeight();
+    this.keepPlaceWhenTurned();
     this.initOverscrollNavigation();
     this.bindDesktopHover();
     this.bindKeyboardShortcuts();
@@ -224,6 +229,17 @@ const Reader = {
     const wrapper = document.getElementById('readerBodyWrapper');
     if (!wrapper) return;
 
+    // On Android the browser sends the click of the same tap a few ms after pointerup, to whatever is under the
+    // finger by then: the menu's own backdrop, which closed the menu again before it was seen. Drop that one click.
+    let openedAt = -Infinity;
+    window.addEventListener('click', (e) => {
+      if (e.timeStamp - openedAt > 400) return;
+      openedAt = -Infinity;
+      if (wrapper.contains(e.target)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }, true);
+
     wrapper.addEventListener('pointerup', (e) => {
       // Don't trigger on buttons, links, or inputs
       if (e.target.closest('button, a, input, select')) return;
@@ -234,6 +250,7 @@ const Reader = {
 
       // Mobile: slide up quick sheet
       if (window.innerWidth <= 768) {
+        if (e.pointerType === 'touch') openedAt = e.timeStamp;
         if (window.App && typeof window.App.openMobileQuickSheet === 'function') {
           window.App.openMobileQuickSheet();
         } else {
@@ -458,6 +475,43 @@ const Reader = {
     }
     window.addEventListener('orientationchange', () => setTimeout(apply, 250));
     window.addEventListener('resize', apply, { passive: true });
+  },
+
+  // Turning the phone (or resizing the window) re-wraps every line, so the same scroll height is another part of the
+  // chapter. Remember the line at the top while the page rests, and put that line back once the width has changed.
+  keepPlaceWhenTurned() {
+    let spot = null, timer = null, holdUntil = 0, width = window.innerWidth;
+    const reading = () => this.currentChapter && document.getElementById('readerView').style.display !== 'none';
+    const note = () => {
+      if (!reading() || this.isRestoringScroll) return;
+      const { el } = this.getTopVisibleParagraph();
+      if (!el) return;
+      const box = el.getBoundingClientRect();
+      const line = this.getTopInset() + 4;
+      // How far into the paragraph the top line is; negative when the paragraph starts below it
+      spot = { el, top: window.scrollY <= 2, part: box.height > 0 && box.top < line ? (line - box.top) / box.height : 0, gap: Math.max(0, box.top - line) };
+    };
+    const rest = () => {
+      clearTimeout(timer);
+      timer = setTimeout(note, Math.max(150, holdUntil - Date.now()));
+    };
+    window.addEventListener('scroll', rest, { passive: true });
+    window.addEventListener('resize', () => {
+      if (window.innerWidth === width) return; // the phone's own address bar sliding in or out
+      width = window.innerWidth;
+      holdUntil = Date.now() + 400;
+      clearTimeout(timer);
+      if (!reading() || this.isRestoringScroll || !spot || !spot.el.isConnected) return;
+      const put = () => {
+        if (!spot || !spot.el.isConnected) return;
+        const box = spot.el.getBoundingClientRect();
+        const line = this.getTopInset() + 4;
+        window.scrollTo(0, spot.top ? 0 : Math.max(0, window.scrollY + box.top + spot.part * box.height - spot.gap - line));
+      };
+      requestAnimationFrame(put);
+      setTimeout(put, 250); // the bar's height and late layout settle a moment after the turn
+      rest();
+    }, { passive: true });
   },
 
   toggleControls() {

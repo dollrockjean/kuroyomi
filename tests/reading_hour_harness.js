@@ -1,0 +1,56 @@
+// Runs the real reader.js and app.js pieces found broken while reading for an hour (2026-12-25), with browser stubs.
+// Usage: node reading_hour_harness.js turn|tap|titles
+'use strict';
+const fs = require('fs'), path = require('path'), vm = require('vm');
+const JS = path.join(__dirname, '..', 'public', 'js');
+const tick = ms => new Promise(r => setTimeout(r, ms));
+const on = {}, add = (t, f) => { (on[t] = on[t] || []).push(f); };
+const fire = (t, e) => (on[t] || []).forEach(f => f(e || {}));
+const ids = {};
+const win = { innerWidth: 390, innerHeight: 844, scrollY: 0, scrollTo(x, y) { ctx.scrollY = win.scrollY = y; fire('scroll'); }, addEventListener: add };
+const decode = s => s.replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
+const ctx = Object.assign(win, {
+  console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, setInterval() {}, clearInterval() {}, Date, Math, Map, Set,
+  requestAnimationFrame: f => setTimeout(f, 16), navigator: { onLine: true }, localStorage: { getItem: () => null, setItem() {} },
+  getSelection: () => ({ toString: () => '' }), matchMedia: () => ({ matches: true, addEventListener() {} }),
+  document: { getElementById: id => ids[id] || null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, documentElement: { style: { setProperty() {} } }, body: {},
+    createElement: () => ({ set innerHTML(v) { this.value = decode(String(v)); } }) }
+});
+ctx.window = ctx; ctx.globalThis = ctx; vm.createContext(ctx);
+const load = (f, name) => vm.runInContext(fs.readFileSync(path.join(JS, f), 'utf8') + `\n;globalThis.${name} = typeof ${name} !== 'undefined' ? ${name} : globalThis.${name};`, ctx, { filename: f });
+
+(async () => {
+  const out = {};
+  if (process.argv[2] === 'turn') {
+    load('reader.js', 'Reader');
+    const R = ctx.Reader;
+    // 100 paragraphs whose height halves when the page is twice as wide
+    const tall = () => Math.round(300 * 390 / win.innerWidth);
+    const paras = [...Array(100).keys()].map(i => ({ i, isConnected: true, getBoundingClientRect: () => ({ top: i * tall() - win.scrollY, height: tall(), bottom: (i + 1) * tall() - win.scrollY, width: win.innerWidth }) }));
+    ids.readerView = { style: { display: 'block' } };
+    R.currentChapter = { id: 'c' }; R.getTopInset = () => 0;
+    R.getTopVisibleParagraph = () => { const el = paras.find(p => p.getBoundingClientRect().bottom > 4); return { el, index: el.i, pid: el.i }; };
+    R.keepPlaceWhenTurned();
+    const top = () => R.getTopVisibleParagraph().pid;
+    win.scrollTo(0, 20 * 300 + 90); await tick(200); out.before = top();
+    win.innerWidth = 844; fire('resize'); out.wrapped = top(); await tick(700); out.sideways = top();
+    win.innerWidth = 390; fire('resize'); await tick(700); out.back = top(); out.y = win.scrollY;
+    fire('resize'); await tick(50); win.scrollTo(0, 3000); win.innerHeight = 700; fire('resize'); await tick(400); out.barSlide = win.scrollY;
+  } else if (process.argv[2] === 'tap') {
+    load('reader.js', 'Reader');
+    const body = {}, wrapper = { addEventListener: (t, f) => { body[t] = f; }, contains: () => false }; ids.readerBodyWrapper = wrapper;
+    let opened = 0; ctx.App = { openMobileQuickSheet: () => { opened++; }, toggleMasterPanel() {} };
+    ctx.Reader.bindCenterScreenTap();
+    const text = { closest: () => null, tagName: 'P' };
+    const click = t => { let gone = false; fire('click', { timeStamp: t, target: {}, stopPropagation() { gone = true; }, stopImmediatePropagation() { gone = true; }, preventDefault() {} }); return gone; };
+    if (body.pointerdown) body.pointerdown({ clientX: 100, clientY: 400, timeStamp: 990, pointerType: 'touch', target: text, isPrimary: true, button: 0 });
+    body.pointerup({ clientX: 100, clientY: 400, timeStamp: 1000, pointerType: 'touch', target: text, isPrimary: true, button: 0 });
+    out.opened = opened; out.sameTap = click(1006); out.nextTap = click(1300);
+  } else {
+    const src = fs.readFileSync(path.join(JS, 'app.js'), 'utf8');
+    vm.runInContext(src.slice(src.indexOf('function plainTitle'), src.indexOf('const FALLBACK_COVER')) + ';globalThis.App1 = {' + src.slice(src.indexOf('  formatResumeChapterTag('), src.indexOf('  renderResumeHero(')) + '};', ctx);
+    out.tag = ctx.App1.formatResumeChapterTag({ chapter_title: 'Chapter 1: The Harbor &amp; the Bell', volume_number: 1 });
+    out.plain = ctx.plainTitle('Tom &amp; Jerry'); out.none = ctx.plainTitle(null); out.same = ctx.plainTitle('A < B');
+  }
+  console.log(JSON.stringify(out)); process.exit(0);
+})().catch(e => { console.error(e.stack); process.exit(1); });

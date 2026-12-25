@@ -2289,6 +2289,9 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # The waiting line for new connections. The default of 5 overflows when one page asks for its scripts, covers and
+    # lists at once (or two devices open together): the rest were refused and the page never started (2026-12-25).
+    request_queue_size = 128
     # Up to 40 requests run at once. A request that finds every slot busy waits in its own thread for up
     # to SLOT_WAIT_SECONDS instead of being refused on the spot: a Kokoro paragraph holds a slot for the
     # whole Render -> Cloudflare -> PC trip, and an instant 503 made the phone think the PC was down and

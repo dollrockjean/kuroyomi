@@ -2817,7 +2817,7 @@ body.reading-mode .main-content {
   padding: 0 12px;
   font-size: 11px;
   font-weight: 700;
-  color: #ef4444 !important;
+  color: #fff !important; /* on the red button of index.html; red on red could not be read */
   background: var(--bg-surface);
   border: 1px solid rgba(239, 68, 68, 0.4);
   border-radius: 8px;
