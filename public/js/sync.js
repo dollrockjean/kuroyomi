@@ -579,17 +579,23 @@ const SyncService = {
 
   // Library open: push this device's newer reading spots (made offline or while the server was asleep) and adopt
   // newer spots from other devices, so the phone and the computer always open at the latest place.
-  async reconcileProgress(novels) {
+  // The server's short summary of this account (book versions and reading places), or null when it cannot be had
+  async fetchState() {
     const uid = this.currentUserId || Storage.getUserId();
-    if (!uid || !navigator.onLine) return { pushed: 0, pulled: 0 };
-    let state = null;
+    if (!uid || !navigator.onLine) return null;
     try {
       const res = await fetchWithTimeout(`/api/sync/state?user_id=${encodeURIComponent(uid)}`, {
         headers: { 'X-Device-Token': Storage.getDeviceToken() || '' }, cache: 'no-store'
       }, 10000);
-      if (!res.ok) return { pushed: 0, pulled: 0 };
-      state = await res.json();
-    } catch (e) { return { pushed: 0, pulled: 0 }; }
+      return res.ok ? await res.json() : null;
+    } catch (e) { return null; }
+  },
+
+  async reconcileProgress(novels, known = null) {
+    const uid = this.currentUserId || Storage.getUserId();
+    if (!uid || !navigator.onLine) return { pushed: 0, pulled: 0 };
+    const state = known || await this.fetchState();
+    if (!state) return { pushed: 0, pulled: 0 };
     this.lastState = state;
     const serverProg = new Map((state.progress || []).map(p => [p.novel_id, p]));
     const serverNovels = new Set((state.novels || []).map(n => n.id));

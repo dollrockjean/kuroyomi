@@ -183,6 +183,17 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+    # Without these every page turn and library load read the whole chapters table (tens of MB) from disk
+    for name, target in [
+        ("idx_novels_user", "novels(user_id)"),
+        ("idx_volumes_novel", "volumes(novel_id)"),
+        ("idx_chapters_novel", "chapters(novel_id, global_index)"),
+        ("idx_chapters_volume", "chapters(volume_id)"),
+        ("idx_progress_novel", "reading_progress(novel_id)"),
+        ("idx_devices_user", "devices(user_id)"),
+    ]:
+        cursor.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+
     conn.commit()
     conn.close()
 

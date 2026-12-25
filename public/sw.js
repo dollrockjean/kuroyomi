@@ -89,9 +89,16 @@ self.addEventListener('activate', (event) => {
 // Re-reads one cached stylesheet or script from the network, ignoring the browser's own cache, and
 // only disturbs the page when the bytes really changed: then the running app is told, so it reloads
 // into the new code instead of waiting for someone to notice.
+// 'no-cache' always asks the server, but with the fingerprint of the copy we hold, so an unchanged file costs a short
+// "still the same" instead of the whole file. Pictures and icons are asked for at most every ten minutes: read-aloud
+// makes the lock screen fetch its icons again at every paragraph.
+const lastAsked = new Map();
 async function revalidateAsset(request, cachedClone) {
+  const isPicture = /\.(png|ico|svg|jpe?g|webp)$/i.test(new URL(request.url).pathname);
+  if (isPicture && Date.now() - (lastAsked.get(request.url) || 0) < 600000) return;
+  lastAsked.set(request.url, Date.now());
   try {
-    const fresh = await fetch(request, { cache: 'reload' });
+    const fresh = await fetch(request, { cache: 'no-cache' });
     if (!fresh || fresh.status !== 200) return;
     const copy = fresh.clone();
     const [oldText, newText] = await Promise.all([cachedClone.text(), fresh.text()]);

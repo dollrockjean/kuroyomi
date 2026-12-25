@@ -485,12 +485,20 @@ const Reader = {
       // 1. Attempt network fetch if online
       if (navigator.onLine && userId !== 'offline_user') {
         try {
+          const held = await Quick.get('book:' + novelId);
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 15000);
-          const res = await fetch(`/api/novels/${encodeURIComponent(novelId)}?user_id=${encodeURIComponent(userId)}`, { signal: controller.signal });
+          const res = await fetch(`/api/novels/${encodeURIComponent(novelId)}?user_id=${encodeURIComponent(userId)}&lite=1&have=${held ? held.tag : ''}`, { signal: controller.signal });
           clearTimeout(timer);
           if (res.ok) {
             data = await res.json();
+            if (data.unchanged) {
+              data.volumes = held.volumes;
+              data.chapters = held.chapters;
+            } else if (data.list_tag) {
+              Quick.set('book:' + novelId, { tag: data.list_tag, volumes: data.volumes, chapters: data.chapters });
+            }
+            if (data.novel) App.fillCovers(userId, [data.novel]);
           }
         } catch (netErr) {
           console.warn('Network novel fetch failed, attempting offline cache:', netErr);
@@ -509,6 +517,7 @@ const Reader = {
       }
 
       this.currentNovel = data.novel;
+      this._listTag = data.list_tag || '';
       this.volumes = data.volumes || [];
       this.chapterList = data.chapters || [];
       this._tocKey = null; // rebuild the chapter list once for this book
@@ -636,10 +645,14 @@ const Reader = {
     }
     // Request token: a slower earlier load must not render over (or be saved after) a newer tap
     const seq = this._loadSeq = (this._loadSeq || 0) + 1;
-    App.showLoading('Loading chapter...');
     try {
       const userId = SyncService.currentUserId || Storage.getUserId() || 'universal_device_mirror';
-      let ch = null;
+      // A copy made from this very version of the book is what the server would send, so the page turns at once.
+      // The book's version is asked for every time it is opened or the app comes back.
+      let ch = isTtsAdvance ? null : await this.currentCopy(chapterId);
+      if (seq !== this._loadSeq) return null;
+      let isSaved = !!ch;
+      if (!ch) App.showLoading('Loading chapter...');
 
       // 0. Read-aloud advancing to the next chapter: use the preloaded copy so the audio gap stays tiny
       if (isTtsAdvance) {
@@ -661,7 +674,8 @@ const Reader = {
             ch = await res.json();
             if (seq !== this._loadSeq) { clearTimeout(timer); return null; }
             if (ch && !ch.error && typeof IDB !== 'undefined') {
-              IDB.saveCachedChapter(ch);
+              IDB.saveCachedChapter(this.stampVersion(ch));
+              isSaved = true;
             }
           }
           clearTimeout(timer);
@@ -684,7 +698,7 @@ const Reader = {
 
       this.currentChapter = ch;
       this.currentVolumeId = ch.volume_id;
-      if (typeof IDB !== 'undefined') {
+      if (!isSaved && typeof IDB !== 'undefined') {
         IDB.saveCachedChapter(ch);
       }
       this.prefetchUpcomingChapters(ch);
@@ -945,7 +959,7 @@ const Reader = {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 6000);
-      const res = await fetch(`/api/novels/${encodeURIComponent(this.currentNovel.id)}?user_id=${encodeURIComponent(userId)}`, {
+      const res = await fetch(`/api/novels/${encodeURIComponent(novelId)}?user_id=${encodeURIComponent(userId)}&lite=1&have=${this._listTag || ''}`, {
         cache: 'no-store',
         signal: controller.signal
       });
@@ -953,6 +967,18 @@ const Reader = {
       if (!res.ok) return;
 
       const data = await res.json();
+      if (data && data.novel && this.currentNovel && this.currentNovel.id === novelId) {
+        // The book was changed elsewhere: its saved chapter copies no longer count as current, and new chapters show up
+        this.currentNovel.updated_at = data.novel.updated_at;
+        if (data.list_tag && !data.unchanged) {
+          this._listTag = data.list_tag;
+          this.volumes = data.volumes || [];
+          this.chapterList = data.chapters || [];
+          this._tocKey = null;
+          this.renderTOC();
+          Quick.set('book:' + novelId, { tag: data.list_tag, volumes: data.volumes, chapters: data.chapters });
+        }
+      }
       if (!data || !data.progress || !data.progress.chapter_id) return;
       // Stale answer for a book/chapter that is no longer open: writing it would corrupt the new book's progress
       if (!this.currentNovel || this.currentNovel.id !== novelId) return;
@@ -1004,6 +1030,30 @@ const Reader = {
     }
   },
 
+  // Notes which version of the open book a freshly downloaded chapter belongs to
+  stampVersion(ch) {
+    const book = this.currentNovel;
+    if (ch && book && book.updated_at && ch.novel_id === book.id) ch.book_version = book.updated_at;
+    return ch;
+  },
+
+  isCurrentCopy(ch) {
+    const book = this.currentNovel;
+    return !!(ch && ch.content_html && book && book.updated_at && ch.novel_id === book.id && ch.book_version === book.updated_at);
+  },
+
+  // The chapter as saved on this device, or null when it is missing or from another version of the book.
+  // Its neighbours come from the book's current chapter list: a copy may predate a newly added chapter.
+  async currentCopy(chapterId) {
+    const at = this.chapterList.findIndex(c => c.id === chapterId);
+    if (at < 0 || typeof IDB === 'undefined') return null;
+    let ch = this.chapterCache.get(chapterId);
+    if (!this.isCurrentCopy(ch)) ch = await this.withTimeout(IDB.getCachedChapter(chapterId), 1000);
+    if (!this.isCurrentCopy(ch)) return null;
+    const near = (c) => (c ? { id: c.id, title: c.title, global_index: c.global_index } : null);
+    return { ...ch, prev_chapter: near(this.chapterList[at - 1]), next_chapter: near(this.chapterList[at + 1]) };
+  },
+
   async prefetchUpcomingChapters(ch) {
     if (!ch || !ch.next_chapter || !navigator.onLine) return;
     try {
@@ -1013,7 +1063,7 @@ const Reader = {
         const nextId = cur.next_chapter.id;
         if (typeof IDB !== 'undefined') {
           const cached = await IDB.getCachedChapter(nextId);
-          if (cached && cached.content_html) {
+          if (this.isCurrentCopy(cached)) {
             cur = cached;
             continue;
           }
@@ -1022,7 +1072,7 @@ const Reader = {
         if (res.ok) {
           const nextCh = await res.json();
           if (nextCh && !nextCh.error && typeof IDB !== 'undefined') {
-            await IDB.saveCachedChapter(nextCh);
+            await IDB.saveCachedChapter(this.stampVersion(nextCh));
           }
           cur = nextCh;
         } else {
@@ -1177,7 +1227,7 @@ const Reader = {
           const fetched = await res.json();
           if (fetched && !fetched.error) {
             ch = fetched;
-            if (typeof IDB !== 'undefined') IDB.saveCachedChapter(ch);
+            if (typeof IDB !== 'undefined') IDB.saveCachedChapter(this.stampVersion(ch));
           }
         }
       } finally {

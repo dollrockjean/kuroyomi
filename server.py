@@ -780,6 +780,26 @@ def parse_json_body(raw):
 CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
+_FILE_ETAGS = {}
+
+
+def file_etag(path):
+    """Fingerprint of a public file's bytes, worked out again only when the file on disk changes."""
+    st = os.stat(path)
+    key = (st.st_mtime_ns, st.st_size)
+    known = _FILE_ETAGS.get(path)
+    if not known or known[0] != key:
+        with open(path, "rb") as f:
+            known = (key, '"' + hashlib.md5(f.read()).hexdigest() + '"')
+        _FILE_ETAGS[path] = known
+    return known[1]
+
+
+def cover_tag(cover):
+    """Short fingerprint of a cover picture ('' for none), so the app knows whether its saved copy is still right."""
+    return hashlib.md5(cover.encode("utf-8")).hexdigest()[:16] if cover else ""
+
+
 class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
     # Without a socket timeout a client that sends fewer body bytes than its Content-Length says (a phone that loses
     # signal mid-save) pins a worker thread forever; enough of those and the server stops answering. This limits each
@@ -829,7 +849,24 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache, must-revalidate")
         elif any(path.startswith(p) for p in ("/js/", "/css/", "/icons/")):
             self.send_header("Cache-Control", "public, max-age=86400")
+        tag, self._etag = getattr(self, "_etag", None), None
+        if tag:
+            self.send_header("ETag", tag)
         super().end_headers()
+
+    def answer_unchanged(self, disk_path):
+        """Marks a file with a fingerprint of its bytes. True when the caller already holds that exact copy (304 sent)."""
+        try:
+            tag = file_etag(disk_path)
+        except OSError:
+            return False
+        held = [t.strip().removeprefix("W/") for t in (self.headers.get("If-None-Match") or "").split(",")]
+        self._etag = tag
+        if tag not in held:
+            return False
+        self.send_response(304)
+        self.end_headers()
+        return True
 
     def client_ip(self):
         """The caller's address, looking through a hosting proxy (Render, Fly) when the direct peer is a private one."""
@@ -944,6 +981,8 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
 
         # Check if file exists in public/
         if os.path.exists(disk_path) and os.path.isfile(disk_path):
+            if self.answer_unchanged(disk_path):
+                return
             return super().do_GET()
 
         # Fallback to index.html
@@ -953,6 +992,7 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
     def handle_api_get(self, path, query):
         conn = database.get_db()
         cur = conn.cursor()
+        lite = query.get("lite", [""])[0] == "1"  # the app asks for answers without the parts it already holds
 
         # 1. Device Session Check ("Remember This Device")
         if path == "/api/auth/device-session":
@@ -1029,8 +1069,8 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
 
             cur.execute("""
                 SELECT n.*,
-                       COUNT(DISTINCT v.id) as volume_count,
-                       COUNT(DISTINCT c.id) as total_chapters,
+                       (SELECT COUNT(*) FROM volumes v WHERE v.novel_id = n.id) as volume_count,
+                       (SELECT COUNT(*) FROM chapters c WHERE c.novel_id = n.id) as total_chapters,
                        p.chapter_id as progress_chapter_id,
                        p.paragraph_index as progress_paragraph,
                        p.scroll_percent as progress_scroll,
@@ -1038,8 +1078,6 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                        last_ch.title as last_chapter_title,
                        last_ch.global_index as last_chapter_global_index
                 FROM novels n
-                LEFT JOIN volumes v ON n.id = v.novel_id
-                LEFT JOIN chapters c ON n.id = c.novel_id
                 LEFT JOIN reading_progress p ON n.id = p.novel_id AND p.user_id = ?
                 LEFT JOIN chapters last_ch ON p.chapter_id = last_ch.id
                 WHERE n.user_id = ?
@@ -1069,8 +1107,25 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                     r["progress_overall_percent"] = round(min(100.0, max(0.0, s_pct / float(tot))), 1)
                 else:
                     r["progress_overall_percent"] = 0.0
+                if lite:
+                    # Covers are most of this answer and almost never change: send a fingerprint, and the app asks
+                    # /api/covers only for the ones it does not hold yet.
+                    r["cover_tag"] = cover_tag(r.pop("cover_data", None))
             conn.close()
             self.send_json({"novels": rows})
+            return
+
+        # 3b. Covers the app does not hold yet
+        if path == "/api/covers":
+            user_id = query.get("user_id", [""])[0]
+            ids = [i for i in query.get("ids", [""])[0].split(",") if i][:200]
+            covers = {}
+            if user_id and ids:
+                marks = ",".join("?" * len(ids))
+                cur.execute(f"SELECT id, cover_data FROM novels WHERE user_id = ? AND id IN ({marks})", [user_id] + ids)
+                covers = {r["id"]: {"tag": cover_tag(r["cover_data"]), "data": r["cover_data"]} for r in cur.fetchall()}
+            conn.close()
+            self.send_json({"covers": covers})
             return
 
         # 4. Get Novel Details + Volume Breakdown
@@ -1106,6 +1161,17 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
             conn.close()
             novel_public = dict(nov_row)
             novel_public.pop("user_id", None)  # the owner's id is a credential-grade value; never hand it to other callers
+            if lite:
+                # A long book's chapter list is hundreds of KB: send it only when it differs from the app's saved copy.
+                novel_public["cover_tag"] = cover_tag(novel_public.pop("cover_data", None))
+                tag = hashlib.md5(json.dumps([volumes, chapters]).encode("utf-8")).hexdigest()
+                answer = {"novel": novel_public, "progress": progress, "list_tag": tag}
+                if query.get("have", [""])[0] == tag:
+                    answer["unchanged"] = True
+                else:
+                    answer.update(volumes=volumes, chapters=chapters)
+                self.send_json(answer)
+                return
             self.send_json({
                 "novel": novel_public,
                 "volumes": volumes,
@@ -1179,6 +1245,8 @@ class NovelReaderHandler(http.server.SimpleHTTPRequestHandler):
                     last_data = dict(last_row)
                     last_data.pop("client_id", None)
                     last_data.pop("client_ts", None)
+                    if lite:
+                        last_data["cover_tag"] = cover_tag(last_data.pop("cover_data", None))
 
             if last_data:
                 cur.execute("SELECT COUNT(*) as total_chapters FROM chapters WHERE novel_id = ?", (last_data["novel_id"],))

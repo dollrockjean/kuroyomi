@@ -373,7 +373,13 @@ const App = {
           refreshing = true;
           App.reloadForUpdate();
         };
-        navigator.serviceWorker.addEventListener('controllerchange', reloadOnce);
+        // On the very first launch no worker runs this page yet, and the first one taking over is not an update: the
+        // page is fresh from the network. Reloading there threw away the first library load and offline copy.
+        let controlled = !!navigator.serviceWorker.controller;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (controlled) reloadOnce();
+          controlled = true;
+        });
         // The worker serves scripts from its cache first, so the app can be running code the server
         // has already replaced. When the worker finds a changed file it says so, and we reload into
         // it rather than leaving him with an old reader (2026-11-24).
@@ -393,7 +399,9 @@ const App = {
         this.rescueStaleBuild();
       }
 
-      // 3. Connect to sync service & fetch cloud account settings (instant local fallback if offline)
+      // 3. Show the library as this device last saw it, then connect to the sync service & fetch cloud account
+      // settings (instant local fallback if offline)
+      await this.showSavedLibrary();
       const session = await SyncService.init();
       if (typeof TTSEngine !== 'undefined' && typeof TTSEngine.probeEngines === 'function') {
         TTSEngine.probeEngines(true);
@@ -2102,7 +2110,7 @@ const App = {
           if (!this._lastWakeCheck || (Date.now() - this._lastWakeCheck > 8000)) {
             this._lastWakeCheck = Date.now();
             if (this.currentView === 'library') {
-              this.loadLibrary(false);
+              this.refreshLibrary();
             } else if (this.currentView === 'reader' && typeof Reader !== 'undefined' && Reader.checkRemoteSync) {
               Reader.checkRemoteSync();
             }
@@ -2117,7 +2125,7 @@ const App = {
     // Periodic background sync: check for new books and progress every 30s when active
     setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine && this.currentView === 'library') {
-        this.loadLibrary(false);
+        this.refreshLibrary();
       }
     }, 30000);
   },
@@ -2138,9 +2146,83 @@ const App = {
     }
   },
 
+  // Puts the covers this device already holds on the rows, and downloads only the ones that are new or changed.
+  // Rows come from the server with a cover_tag (a fingerprint) in place of the picture.
+  async fillCovers(userId, rows, signal) {
+    const wanted = rows.filter(r => r && r.cover_tag !== undefined);
+    if (!wanted.length) return;
+    if (!this._covers || this._covers.uid !== userId) {
+      this._covers = { uid: userId, held: (await Quick.get('covers:' + userId)) || {} };
+    }
+    const held = this._covers.held;
+    const idOf = (r) => r.novel_id || r.id;
+    const fits = (r) => !r.cover_tag || (held[idOf(r)] && held[idOf(r)].tag === r.cover_tag);
+    const missing = [...new Set(wanted.filter(r => !fits(r)).map(idOf))];
+    try {
+      for (let i = 0; i < missing.length; i += 20) {
+        const ids = missing.slice(i, i + 20).map(encodeURIComponent).join(',');
+        const res = await fetch(`/api/covers?user_id=${encodeURIComponent(userId)}&ids=${ids}`, { signal });
+        if (!res.ok) break;
+        const data = await res.json();
+        Object.assign(held, data.covers || {});
+      }
+    } catch (e) {
+      console.warn('Covers not loaded, showing the saved ones:', e);
+    }
+    wanted.forEach(r => { r.cover_data = r.cover_tag && held[idOf(r)] ? held[idOf(r)].data : null; });
+    if (missing.length) Quick.set('covers:' + userId, held);
+  },
+
+  // Paints the library exactly as this device last saw it, before the sign-in and the downloads. A pairing link is
+  // about to change accounts, so nothing is shown early for it.
+  async showSavedLibrary() {
+    try {
+      const userId = Storage.getUserId();
+      if (!userId || /[?&](pair|key|uid)=/.test(window.location.search)) return;
+      const saved = await Quick.get('library:' + userId);
+      if (!saved || !saved.novels || !saved.novels.length || (this.novels && this.novels.length)) return;
+      this._covers = { uid: userId, held: (await Quick.get('covers:' + userId)) || {} };
+      const cover = (id) => (this._covers.held[id] || {}).data || null;
+      this.novels = saved.novels.map(n => ({ ...n, cover_data: cover(n.id) }));
+      this._savedShownFor = userId;
+      this.renderResumeHero(saved.last_read ? { ...saved.last_read, cover_data: cover(saved.last_read.novel_id) } : null);
+      this.renderLibraryGrid();
+      this.hideLoading();
+    } catch (e) {
+      console.warn('Saved library not shown:', e);
+    }
+  },
+
+  // What the server holds, boiled down to one string: when it has not moved, there is nothing to download or redraw
+  stateKey(state) {
+    return JSON.stringify([
+      (state.novels || []).map(n => [n.id, n.title, n.author, n.updated_at, n.chapter_count, n.has_cover]),
+      (state.progress || []).map(p => [p.novel_id, p.chapter_id, p.paragraph_index, p.scroll_percent, p.updated_at])
+    ]);
+  },
+
+  // The timed refresh and coming back to the app: one small question first, the full load only if something changed
+  async refreshLibrary() {
+    const seen = this._seenState;
+    if (seen && seen.uid === SyncService.currentUserId && this.novels && this.novels.length) {
+      const state = await SyncService.fetchState();
+      if (state && this.stateKey(state) === seen.key) {
+        const r = await SyncService.reconcileProgress(this.novels, state);
+        if (!r.pushed && !r.pulled) return;
+      }
+    }
+    return this.loadLibrary(false);
+  },
+
   async loadLibrary(allowAutoRestore = true) {
     try {
       const userId = SyncService.currentUserId || Storage.getUserId() || 'universal_device_mirror';
+      // The early picture belongs to the account this device last used; signing in may have picked another one
+      const savedShown = this._savedShownFor;
+      this._savedShownFor = null;
+      if (savedShown && savedShown !== userId) this.novels = [];
+      this._seenState = null;
+      let state = null;
 
       // Immediate loading skeleton if library is empty to avoid any blank or frozen appearance
       if (!this.novels || this.novels.length === 0) {
@@ -2164,14 +2246,18 @@ const App = {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 20000);
 
-          const [novelsRes, lastReadRes] = await Promise.all([
-            fetch(`/api/novels?user_id=${encodeURIComponent(userId)}`, { signal: controller.signal }),
-            fetch(`/api/last-read?user_id=${encodeURIComponent(userId)}`, { signal: controller.signal })
+          const [novelsRes, lastReadRes, stateNow] = await Promise.all([
+            fetch(`/api/novels?user_id=${encodeURIComponent(userId)}&lite=1`, { signal: controller.signal }),
+            fetch(`/api/last-read?user_id=${encodeURIComponent(userId)}&lite=1`, { signal: controller.signal }),
+            SyncService.fetchState()
           ]);
-          clearTimeout(timer);
+          state = stateNow;
 
           if (novelsRes.ok) novelsData = await novelsRes.json();
           if (lastReadRes.ok) lastReadData = await lastReadRes.json();
+          await this.fillCovers(userId, [...((novelsData && novelsData.novels) || []), lastReadData && lastReadData.last_read],
+            controller.signal);
+          clearTimeout(timer);
         } catch (netErr) {
           console.warn('Network error loading library, checking local offline mirror:', netErr);
         }
@@ -2240,15 +2326,20 @@ const App = {
 
       if (novelsData && novelsData.novels && novelsData.novels.length > 0) {
         this.novels = novelsData.novels;
-      } else if (!this.novels || this.novels.length === 0) {
-        this.novels = novelsData ? (novelsData.novels || []) : [];
+      } else if (savedShown || !this.novels || this.novels.length === 0) {
+        // An empty answer from the server also clears books that were only the early picture; no answer keeps them
+        if (novelsData || !this.novels) this.novels = novelsData ? (novelsData.novels || []) : [];
       }
+      if (novelsData && Array.isArray(novelsData.novels)) this.saveLibraryList(userId, lastReadData);
 
       // Auto-Shield: Check if server is missing any books present in local device mirror
       if (allowAutoRestore && typeof IDB !== 'undefined') {
-        const mirroredBackup = await IDB.getLibraryMirror(userId, false);
+        const serverNovelIds = new Set(this.novels.map(n => n.id));
+        // Its short index answers "is any book missing?"; the whole copy is read only when one is
+        const index = await IDB.getMirrorIndex(userId);
+        const mirroredBackup = index && index.novels.some(n => !serverNovelIds.has(n.id))
+          ? await IDB.getLibraryMirror(userId, false) : null;
         if (mirroredBackup && mirroredBackup.novels && mirroredBackup.novels.length > 0) {
-          const serverNovelIds = new Set(this.novels.map(n => n.id));
           const missingNovels = mirroredBackup.novels.filter(n => !serverNovelIds.has(n.id));
 
           if (missingNovels.length > 0) {
@@ -2278,8 +2369,13 @@ const App = {
       // If server has novels, update our local device mirror safely
       if (this.novels.length > 0) {
         this.retryPendingCovers();
-        this.updateDeviceMirror();
-        SyncService.reconcileProgress(this.novels).then((r) => {
+        this.updateDeviceMirror(state).then((current) => {
+          // Remember this state only when the books on screen and the offline copy both match it
+          if (current && state && novelsData && this.matchesState(state)) {
+            this._seenState = { uid: userId, key: this.stateKey(state) };
+          }
+        });
+        SyncService.reconcileProgress(this.novels, state).then((r) => {
           if (r && r.pulled > 0 && this.currentView !== 'reader') {
             fetch(`/api/last-read?user_id=${encodeURIComponent(userId)}`).then(x => x.json())
               .then(d => this.renderResumeHero(d ? d.last_read : null)).catch(() => {});
@@ -2287,14 +2383,31 @@ const App = {
         }).catch(() => {});
       }
 
-      this.renderResumeHero(lastReadData ? lastReadData.last_read : null);
-      this.renderLibraryGrid();
+      if (lastReadData || !savedShown) this.renderResumeHero(lastReadData ? lastReadData.last_read : null);
+      this.renderLibraryGrid(true);
       this.updateMirrorStatus();
       this.updateOfflineBadges();
       this.checkSleepTimerResume();
     } catch (e) {
       console.warn('Error loading library:', e);
     }
+  },
+
+  // Keeps the list (without covers) for the next launch's early picture
+  saveLibraryList(userId, lastReadData) {
+    const bare = ({ cover_data, ...rest }) => rest;
+    const last = lastReadData && lastReadData.last_read;
+    Quick.set('library:' + userId, { novels: this.novels.map(bare), last_read: last ? bare(last) : null });
+  },
+
+  matchesState(state) {
+    const progress = new Map((state.progress || []).map(p => [p.novel_id, p.updated_at]));
+    const shown = new Map(this.novels.map(n => [n.id, n]));
+    return (state.novels || []).length === this.novels.length && state.novels.every(s => {
+      const n = shown.get(s.id);
+      return n && n.updated_at === s.updated_at && n.total_chapters === s.chapter_count
+        && (n.last_read_at || null) === (progress.get(s.id) || null);
+    });
   },
 
   // The device mirror's reading positions are only as fresh as the last library load. Before pushing it to a server
@@ -2321,27 +2434,25 @@ const App = {
     }
   },
 
-  async updateDeviceMirror() {
+  // Answers true when the offline copy is known to match the server
+  async updateDeviceMirror(state = null) {
     try {
       const userId = SyncService.currentUserId;
       if (!userId || typeof IDB === 'undefined') return;
 
       // The full backup holds every chapter of every book (tens of MB). Only download it when the server's book list
       // or chapter counts differ from this device's copy; this used to run on every library open and made it slow.
-      const localBackup = await IDB.getLibraryMirror(userId);
+      const index = await IDB.getMirrorIndex(userId);
       try {
-        const sres = await fetch(`/api/sync/state?user_id=${encodeURIComponent(userId)}`, {
-          headers: { 'X-Device-Token': Storage.getDeviceToken() || '' }, cache: 'no-store'
-        });
-        if (sres.ok && localBackup && Array.isArray(localBackup.novels)) {
-          const st = await sres.json();
-          const localCounts = new Map();
-          for (const c of (localBackup.chapters || [])) localCounts.set(c.novel_id, (localCounts.get(c.novel_id) || 0) + 1);
-          const localCovers = new Map(localBackup.novels.map(n => [n.id, (n.cover_data || '').length]));
-          const same = (st.novels || []).length > 0 && (st.novels || []).every(n =>
-            localCounts.get(n.id) === n.chapter_count && localCovers.has(n.id) && (!!n.has_cover) === (localCovers.get(n.id) > 0)
-            && !(n.updated_at && localBackup.novels.find(m => m.id === n.id && (m.updated_at || 0) + 1 < n.updated_at)));
-          if (same && (st.novels || []).length >= localBackup.novels.filter(n => !n.id.startsWith('nov_demo')).length) return;
+        const st = state || await SyncService.fetchState();
+        if (st && index) {
+          const mine = new Map(index.novels.map(n => [n.id, n]));
+          const same = (st.novels || []).length > 0 && st.novels.every(n => {
+            const m = mine.get(n.id);
+            return m && m.chapter_count === n.chapter_count && m.has_cover === !!n.has_cover
+              && !(n.updated_at && m.updated_at + 1 < n.updated_at);
+          });
+          if (same && st.novels.length >= index.novels.filter(n => !n.id.startsWith('nov_demo')).length) return true;
         }
       } catch (e) {}
 
@@ -2351,6 +2462,7 @@ const App = {
       const serverBackup = await res.json();
       if (!serverBackup || !serverBackup.novels) return;
 
+      const localBackup = await IDB.getLibraryMirror(userId);
       if (localBackup && localBackup.novels && localBackup.novels.length > 0) {
         // Safety guard: NEVER overwrite a mirror that has user-uploaded books with a server backup that has FEWER books!
         const localUserBooks = localBackup.novels.filter(n => !n.id.startsWith('nov_demo') && !n.title.includes('Chronicles of the Aether'));
@@ -2371,8 +2483,9 @@ const App = {
       }
 
       if (serverBackup.novels.length > 0) {
-        await IDB.saveLibraryMirror(userId, serverBackup);
+        const saved = await IDB.saveLibraryMirror(userId, serverBackup);
         this.updateMirrorStatus();
+        return saved;
       }
     } catch (e) {
       console.warn('Could not update device mirror:', e);
@@ -2609,9 +2722,24 @@ const App = {
     return list;
   },
 
-  renderLibraryGrid() {
+  // Everything the cards show: when it has not moved since the last drawing, a refresh leaves the cards alone
+  libraryLook() {
+    const s = window.ReaderSettings || {};
+    const uid = (window.SyncService && SyncService.currentUserId) || Storage.getUserId() || 'guest';
+    return JSON.stringify([s.library_view_mode, s.library_sort_by, this.searchQuery, this.novels.map(n => {
+      const { cover_data, ...rest } = n;
+      const cover = this.coverFor(n);
+      const place = Storage.getLocalProgress(n.id, uid) || {};
+      return [rest, cover.length, cover.slice(-60), place.savedAt, place.overallPercent, place.scrollPercent, place.chapterTitle];
+    })]);
+  },
+
+  renderLibraryGrid(onlyIfChanged = false) {
     const grid = document.getElementById('novelGrid');
     if (!grid) return;
+    const look = this.novels.length ? this.libraryLook() : '';
+    if (onlyIfChanged && look && grid._look === look && grid.querySelector('.read-novel-btn')) return;
+    grid._look = look;
     grid.innerHTML = '';
 
     const countBadge = document.getElementById('libraryCountBadge');
@@ -2793,6 +2921,8 @@ const App = {
       if (typeof IDB !== 'undefined') {
         await IDB.removeNovelFromMirror(userId, novelId);
       }
+      Quick.remove('book:' + novelId);
+      if (this._covers) delete this._covers.held[novelId];
 
       // 2. Delete from server
       await fetch('/api/novels/delete', {
@@ -2896,6 +3026,7 @@ const App = {
             }
             // If currently reading this novel, reload chapter content
             if (window.Reader && window.Reader.currentNovel && window.Reader.currentNovel.id === id) {
+              window.Reader.currentNovel.updated_at = null; // the saved chapter copies are from before the cleaning
               if (window.Reader.currentChapter) {
                 window.Reader.loadChapter(window.Reader.currentChapter.id, false);
               }
