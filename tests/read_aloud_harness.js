@@ -615,7 +615,9 @@ async function tick(n, ms) {
     T.isPlaying = true; T.isPaused = false;
     synth.paused = true;          // iOS left it paused after an interruption
     T.speakParagraph(0);
-    await sleep(400);
+    // wait for the second line itself: on a full PC a fixed 0.4 s was too short
+    for (let i = 0; i < 200 && spoken.filter((s) => s.volume !== 0).length < 2; i++) await sleep(25);
+    await sleep(100);   // a third line would be a fault: leave it time to show
     out.spoken = spoken.filter((s) => s.volume !== 0).map((s) => ({ text: s.text, voice: s.voice, lang: s.lang }));
     out.droppedSpeaks = synthLog.filter((l) => /:dropped|:paused/.test(l) && !/" "/.test(l));
     out.resumed = synthLog.includes('resume');
