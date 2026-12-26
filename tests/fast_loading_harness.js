@@ -132,6 +132,20 @@ const scenarios = {
     return { missing: await visit(['one', 'two']), nothingMissing: await visit(['one']) };
   },
 
+  async 'card-place'() {
+    const n = { id: 'n', last_chapter_title: 'Chapter 191', progress_overall_percent: 76.2, last_read_at: 5000 };
+    const card = (local, book = n) => app({
+      Storage: { getUserId: () => 'u', getDeviceToken: () => '', getLocalProgress: () => local }
+    }).cardPlace(book);
+    return {
+      readElsewhere: card({ chapterId: 'c', scrollPercent: 59, savedAt: 5000000 }),
+      leftoverZero: card({ chapterId: 'c', scrollPercent: 0, overallPercent: 0, chapterTitle: 'Chapter 1', savedAt: 5000000 }),
+      readOnHere: card({ chapterId: 'd', scrollPercent: 10, overallPercent: 80, chapterTitle: 'Chapter 200', savedAt: 9000000 }),
+      noLocal: card(null),
+      neverRead: card(null, { id: 'x' })
+    };
+  },
+
   async 'worker-assets'() {
     const asked = [];
     const res = { status: 200, ok: true, clone() { return res; }, text: async () => 'x', arrayBuffer: async () => new ArrayBuffer(1) };

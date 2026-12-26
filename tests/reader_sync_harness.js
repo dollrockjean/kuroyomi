@@ -239,11 +239,12 @@ const scenarios = {
       posts++;
       return jsonRes({ success: true, applied: mode === 'accepted', updated_at: mode === 'accepted' ? 4000 : 2000 });
     };
-    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, savedAt: mode === 'newer-remote' ? 1000 : 9000000 }, 'u1');
+    S.saveLocalProgress('n', { volumeId: 'v', chapterId: 'mine', paragraphIndex: 1, scrollPercent: 1, overallPercent: 88, chapterTitle: 'Mine', globalIndex: 9, savedAt: mode === 'newer-remote' ? 1000 : 9000000 }, 'u1');
     const first = await Sync.reconcileProgress([{ id: 'n' }]);
     const afterFirst = S.getLocalProgress('n', 'u1');
     const second = await Sync.reconcileProgress([{ id: 'n' }]);
-    return { first, second, posts, chapterId: afterFirst.chapterId, savedAt: afterFirst.savedAt, paragraphIndex: afterFirst.paragraphIndex };
+    return { first, second, posts, chapterId: afterFirst.chapterId, savedAt: afterFirst.savedAt, paragraphIndex: afterFirst.paragraphIndex,
+      ofOldPlace: ['overallPercent', 'chapterTitle', 'globalIndex'].filter(k => k in afterFirst) };
   },
 
   // Sync-badge stub: records the last label updateStatus wrote.

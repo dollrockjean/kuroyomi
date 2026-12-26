@@ -17,12 +17,14 @@ class ReconcileProgressTests(unittest.TestCase):
         res = run("reconcile", "accepted")
         self.assertEqual(res["chapterId"], "mine")
         self.assertEqual(res["savedAt"], 4000000)
+        self.assertEqual(len(res["ofOldPlace"]), 3)
 
     def test_newer_remote_spot_is_pulled(self):
         res = run("reconcile", "newer-remote")
         self.assertEqual(res["posts"], 0)
         self.assertEqual(res["chapterId"], "theirs")
         self.assertEqual(res["savedAt"], 5000000)
+        self.assertEqual(res["ofOldPlace"], [], "percent or title of the old place kept for the new one")
 
 
 if __name__ == "__main__":

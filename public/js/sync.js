@@ -591,6 +591,18 @@ const SyncService = {
     } catch (e) { return null; }
   },
 
+  // This device's note of a place read elsewhere. The book percent, chapter title and number of the old place are
+  // dropped: they belong to where this device was, and the library cards would show them for the new place.
+  placeFromServer(local, remote, savedAt) {
+    const { overallPercent, chapterTitle, globalIndex, ...rest } = local || {};
+    return {
+      ...rest,
+      volumeId: remote.volume_id, chapterId: remote.chapter_id,
+      paragraphIndex: remote.paragraph_index || 0, scrollPercent: remote.scroll_percent || 0,
+      savedAt
+    };
+  },
+
   async reconcileProgress(novels, known = null) {
     const uid = this.currentUserId || Storage.getUserId();
     if (!uid || !navigator.onLine) return { pushed: 0, pulled: 0 };
@@ -634,12 +646,7 @@ const SyncService = {
                 // Refused: the server holds a spot it prefers. Take it (when the state we read still matches it)
                 // and its server-time stamp, so this book is not pushed again at every library open.
                 if (remote && Math.abs(serverTs - remoteTs) <= 1500) {
-                  Storage.saveLocalProgress(n.id, {
-                    ...(local || {}),
-                    volumeId: remote.volume_id, chapterId: remote.chapter_id,
-                    paragraphIndex: remote.paragraph_index || 0, scrollPercent: remote.scroll_percent || 0,
-                    savedAt: serverTs
-                  }, uid);
+                  Storage.saveLocalProgress(n.id, this.placeFromServer(local, remote, serverTs), uid);
                   pulled++; pushed--;
                 }
               } else {
@@ -649,12 +656,7 @@ const SyncService = {
           }
         } catch (e) { console.warn('Reconcile push failed for', n.id, e); }
       } else if (remote && remoteTs > localTs + 1500 && !queued.has(n.id)) {
-        Storage.saveLocalProgress(n.id, {
-          ...(local || {}),
-          volumeId: remote.volume_id, chapterId: remote.chapter_id,
-          paragraphIndex: remote.paragraph_index || 0, scrollPercent: remote.scroll_percent || 0,
-          savedAt: remoteTs
-        }, uid);
+        Storage.saveLocalProgress(n.id, this.placeFromServer(local, remote, remoteTs), uid);
         pulled++;
       }
     }

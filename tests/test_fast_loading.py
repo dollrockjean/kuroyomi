@@ -137,6 +137,15 @@ class FastClientTests(unittest.TestCase):
         self.assertEqual(res["missing"], {"restores": 1, "wholeCopyReads": 1})
         self.assertEqual(res["nothingMissing"], {"restores": 0, "wholeCopyReads": 0})
 
+    def test_library_card_shows_the_percent_of_the_book_not_of_the_chapter(self):
+        res = run("card-place")
+        server = {"readPercent": 76, "lastReadTag": "Last: Chapter 191"}
+        self.assertEqual(res["readElsewhere"], server)
+        self.assertEqual(res["leftoverZero"], server)
+        self.assertEqual(res["readOnHere"], {"readPercent": 80, "lastReadTag": "Last: Chapter 200"})
+        self.assertEqual(res["noLocal"], server)
+        self.assertEqual(res["neverRead"], {"readPercent": 0, "lastReadTag": "Not started"})
+
     def test_worker_checks_scripts_every_time_and_pictures_rarely(self):
         res = run("worker-assets")
         self.assertEqual(res, {"script": 3, "icon": 1, "mode": "no-cache"})

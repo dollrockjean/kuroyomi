@@ -2726,6 +2726,27 @@ const App = {
     return list;
   },
 
+  // How far the whole book is read and the last chapter, for a library card: the server's sum, or this device's own
+  // when it has read on since
+  cardPlace(n) {
+    let lastReadTag = n.last_chapter_title ? `Last: ${plainTitle(n.last_chapter_title)}` : 'Not started';
+    let readPercent = Math.round(n.progress_overall_percent || 0);
+    const uid = (window.SyncService && SyncService.currentUserId) || (window.Storage && Storage.getUserId()) || 'guest';
+    const local = (typeof Storage !== 'undefined' && Storage.getLocalProgress) ? Storage.getLocalProgress(n.id, uid) : null;
+    if (local) {
+      const localTime = local.savedAt || 0;
+      const serverTime = (n.last_read_at || 0) * 1000;
+      // The same save on both sides (within a second and a half): the server's sum is the exact one
+      const sameSave = serverTime > 0 && Math.abs(localTime - serverTime) <= 1500;
+      if ((localTime >= serverTime && !sameSave) || readPercent === 0) {
+        // scrollPercent is the place inside one chapter: never shown as the percent of the book
+        if (local.overallPercent !== undefined) readPercent = Math.round(local.overallPercent);
+        if (local.chapterTitle) lastReadTag = `Last: ${plainTitle(local.chapterTitle)}`;
+      }
+    }
+    return { readPercent, lastReadTag };
+  },
+
   // Everything the cards show: when it has not moved since the last drawing, a refresh leaves the cards alone
   libraryLook() {
     const s = window.ReaderSettings || {};
@@ -2801,25 +2822,7 @@ const App = {
 
     items.forEach(n => {
       const coverSrc = this.coverFor(n);
-      let lastReadTag = n.last_chapter_title ? `Last: ${plainTitle(n.last_chapter_title)}` : 'Not started';
-      let readPercent = Math.round(n.progress_overall_percent !== undefined ? n.progress_overall_percent : (n.progress_scroll || 0));
-
-      const activeUserId = (window.SyncService && SyncService.currentUserId) || (window.Storage && Storage.getUserId()) || 'guest';
-      const localProg = (typeof Storage !== 'undefined' && Storage.getLocalProgress) ? Storage.getLocalProgress(n.id, activeUserId) : null;
-      if (localProg) {
-        const localTime = localProg.savedAt || 0;
-        const serverTime = (n.last_read_at || 0) * 1000;
-        if (localTime >= serverTime || readPercent === 0) {
-          if (localProg.overallPercent !== undefined) {
-            readPercent = Math.round(localProg.overallPercent);
-          } else if (localProg.scrollPercent !== undefined) {
-            readPercent = Math.round(localProg.scrollPercent);
-          }
-          if (localProg.chapterTitle) {
-            lastReadTag = `Last: ${plainTitle(localProg.chapterTitle)}`;
-          }
-        }
-      }
+      const { readPercent, lastReadTag } = this.cardPlace(n);
 
       if (viewMode === 'list') {
         const card = document.createElement('div');

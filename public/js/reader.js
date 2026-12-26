@@ -691,9 +691,11 @@ const Reader = {
             targetPid,
             targetPercent,
             {
-              chapterTitle: local.chapterTitle || '',
-              globalIndex: local.globalIndex || 1,
-              overallPercent: local.overallPercent !== undefined ? local.overallPercent : 0
+              // A place read on another device comes without these three: work them out from the chapter list
+              chapterTitle: local.chapterTitle || ((this.chapterList[localChIdx] || {}).title || ''),
+              globalIndex: local.globalIndex || localChIdx + 1 || 1,
+              overallPercent: local.overallPercent !== undefined ? local.overallPercent
+                : Math.min(100, Math.max(0, ((Math.max(0, localChIdx) + (targetPercent / 100)) / (this.chapterList.length || 1)) * 100))
             },
             true
           );

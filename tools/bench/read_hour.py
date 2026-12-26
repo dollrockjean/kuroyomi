@@ -353,6 +353,11 @@ class Person:
         for q in ("#viewListBtn", "#viewTileBtn"):
             await s.press(q); await s.wait(.6); await s.shot("library"); l = await s.look()
             if l["wide"] > 2: await s.wrong("the library is wider than the screen", l["wide"])
+            # "Chapter 183" of a book with 250 chapters must say 73 percent, give or take the place inside the chapter
+            off = await s.p.evaluate("""[...document.querySelectorAll('.novel-card,.novel-card-list')].map(c => c.innerText.replace(/\\s+/g, ' ')).map(t => {
+              const ch = /Last: Chapter (\\d+)/.exec(t), of = /(\\d+) Ch/i.exec(t.replace(/Chapter \\d+/g, '')), pc = /(\\d+)%/.exec(t); if (!ch || !of || !pc) return null;
+              return +pc[1] < (ch[1] - 1) / of[1] * 100 - 1 || +pc[1] > ch[1] / of[1] * 100 + 1 ? t.slice(0, 120) : null }).filter(Boolean)""")
+            if off: await s.wrong("a library card shows the wrong percent", off)
         await s.read(s.book)
     async def add_book(s):
         s.note("add a book file and read it"); keep = s.book; await s.library(); await s.press("#uploadNovelBtn"); await s.wait(.6)
