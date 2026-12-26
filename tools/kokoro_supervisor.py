@@ -223,8 +223,40 @@ class Supervisor:
         return False
 
     # --- second voice engine: VoiceStudio's backend (optional) ------------
+    # It held about 7 GB for days while nobody used the Studio voice (2026-12-25), so it is only open
+    # while somebody listens with it: the voice server touches studio-wanted for every Studio line.
+    # Shorter than the engine's own 15 minutes, after which it drops its model but stays open.
+    STUDIO_IDLE = 840
+
+    def studio_wanted(self):
+        try:
+            return time.time() - os.path.getmtime(os.path.join(self.dir, "studio-wanted")) < self.STUDIO_IDLE
+        except OSError:
+            return False
+
+    def tend_studio(self):
+        """Opens Studio's engine when it is asked for, closes it after a quiet while. Only one that this
+        supervisor started is closed, never one that somebody opened by hand."""
+        if self.studio_wanted():
+            self.ensure_voicestudio()
+            return
+        proc = getattr(self, "vs_proc", None)
+        if proc and proc.poll() is None:
+            log(self.dir, "nobody used the Studio voice for %d minutes; closing its engine (pid %d)"
+                % (self.STUDIO_IDLE // 60, proc.pid))
+            if self._kill_tree(proc.pid):
+                self.vs_proc = None
+
+    def rest(self, seconds, step=2):
+        """Waits for the next round, but opens Studio within seconds when it is asked for."""
+        end = time.time() + seconds
+        while time.time() < end:
+            time.sleep(min(step, max(0.0, end - time.time())))
+            if self.studio_wanted():
+                self.ensure_voicestudio()
+
     def ensure_voicestudio(self):
-        """Keeps VoiceStudio's OmniVoice backend running on 127.0.0.1:3900 when it is installed in
+        """Starts VoiceStudio's OmniVoice backend on 127.0.0.1:3900 when it is installed in
         ~/claude-work/voicestudio. Without it the app's "Studio" voice falls back to Kokoro."""
         root = os.path.join(HOME, "claude-work", "voicestudio")
         py = os.path.join(root, ".venv", "Scripts", "python.exe")
@@ -243,7 +275,9 @@ class Supervisor:
             with open(keyfile, "r", encoding="utf-8") as fh:
                 key = fh.read().strip()
             env = dict(os.environ, OMNIVOICE_API_KEY=key, OMNIVOICE_ANALYTICS_DISABLED="1",
-                       OMNIVOICE_BIND_HOST="127.0.0.1", OMNIVOICE_PORT="3900")
+                       OMNIVOICE_BIND_HOST="127.0.0.1", OMNIVOICE_PORT="3900",
+                       # Speech recognition and watermark models it loads at start; reading aloud uses neither.
+                       OMNIVOICE_PRELOAD_CAPTURE_ASR="0", OMNIVOICE_PRELOAD_WATERMARK="0")
             out = open(os.path.join(self.dir, "voicestudio.log"), "a", encoding="utf-8", errors="replace")
             self.vs_proc = subprocess.Popen(
                 [py, os.path.join("backend", "main.py")], cwd=root, env=env,
@@ -520,7 +554,7 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001
             log(self.dir, "heal failed: %s: %s" % (type(exc).__name__, exc))
         self.ensure_server()
-        self.ensure_voicestudio()
+        self.tend_studio()
         self.check_tunnel()
         self.ensure_tunnel()
         if self.named and not self.tunnel_url:
@@ -537,7 +571,7 @@ class Supervisor:
                     self.tick()
                 except Exception as exc:  # noqa: BLE001
                     log(self.dir, "tick failed: %s: %s" % (type(exc).__name__, exc))
-                time.sleep(ANNOUNCE_EVERY)
+                self.rest(ANNOUNCE_EVERY)
         except KeyboardInterrupt:
             pass
         finally:
