@@ -13,8 +13,8 @@ def src(name):
 class BackgroundTest(unittest.TestCase):
     def test_cloud_failure_in_background_holds_audio_instead_of_device_voice(self):
         js = src("tts.js")
-        self.assertIn("holdInBackgroundInsteadOfDevice(index, why)", js)
-        body = js[js.index("holdInBackgroundInsteadOfDevice(index, why) {"):]
+        self.assertIn("holdInBackgroundInsteadOfDevice(index, why, serverDown = false)", js)
+        body = js[js.index("holdInBackgroundInsteadOfDevice(index, why, serverDown = false) {"):]
         body = body[:body.index("\n  },")]
         self.assertIn("document.hidden", body)
         self.assertIn("this.holdAudioSession()", body)
