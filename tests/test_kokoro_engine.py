@@ -259,7 +259,7 @@ class ServerFileContractTests(unittest.TestCase):
 
     def test_it_is_bound_to_loopback_only(self):
         self.assertIn('HOST = "127.0.0.1"', self.py)
-        self.assertIn("ThreadingHTTPServer((HOST, args.port)", self.py)
+        self.assertIn("VoiceServer((HOST, args.port)", self.py)
         self.assertNotIn('ap.add_argument("--host"', self.py)
 
     def test_the_key_comes_from_the_header_only(self):

@@ -219,6 +219,7 @@ class Supervisor:
             env=dict(os.environ, KOKORO_TOKEN=self.token),  # key via environment, not the command line (other programs can read that)
             stdout=out, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.server_started = time.time()
         log(self.dir, "started kokoro_server (pid %d) with %s" % (self.server_proc.pid, py))
         return False
 
@@ -467,9 +468,32 @@ class Supervisor:
                 return parts[4]
         return None
 
+    # 2026-12-25: the PC ran out of memory for a moment, the voice server's listening thread died of it, and
+    # the program stayed open answering nobody for hours: ensure_server only starts a new one when it has exited.
+    HUNG_TRIES = 4      # asked this many times, HUNG_WAIT seconds apart, before it counts as hung
+    HUNG_WAIT = 10
+    START_GRACE = 300   # loading the voice model takes a while; leave a young server alone
+
+    def heal_hung_server(self):
+        proc = self.server_proc
+        if not proc or proc.poll() is not None:
+            return False
+        if time.time() - getattr(self, "server_started", 0) < self.START_GRACE:
+            return False
+        for _ in range(self.HUNG_TRIES):
+            time.sleep(self.HUNG_WAIT)
+            if self.server_health(timeout=15) or proc.poll() is not None:
+                return False
+        log(self.dir, "the voice server is open but answers nobody; restarting it (pid %d)" % proc.pid)
+        if not self._kill_tree(proc.pid):
+            return False
+        self.server_proc = None
+        return True
+
     def heal(self):
         health = self.server_health()
         if not health:
+            self.heal_hung_server()
             return
         now = time.time()
         if health.get("gpu_lost") and now - getattr(self, "_healed_kokoro", 0) > self.HEAL_EVERY:
