@@ -136,6 +136,59 @@ class StudioResting(Exception):
     pass
 
 
+# Studio's engine held about 7 GB for days without being used, so it is only open while somebody listens
+# with it (2026-12-25). A Studio line that has to be made touches this file; the supervisor sees it,
+# starts the engine, and closes it again after a quiet while. Until it is ready Kokoro reads.
+VS_WANTED_FILE = ""          # set in main(): <data>/studio-wanted
+VS_WARM_TIMEOUT = 90         # the first line loads the model (~25 s)
+VS_WARM_TRIES = 40           # 5 s apart: the engine itself needs a while to open its port
+VS_WARM_WAIT = 5
+VS_WARMING = threading.Lock()
+
+
+def studio_wanted():
+    if VS_WANTED_FILE:
+        try:
+            with open(VS_WANTED_FILE, "w", encoding="utf-8") as fh:
+                fh.write("%d\n" % time.time())
+        except OSError as exc:
+            log("could not ask for Studio: %s" % exc)
+
+
+def studio_open():
+    import socket
+    from urllib.parse import urlsplit
+    u = urlsplit(VS_URL)
+    try:
+        with socket.create_connection((u.hostname, u.port or 80), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def studio_gate():
+    """Called before a Studio line is made. Raises StudioResting at once while the engine is not ready
+    (Kokoro reads that line) and gets it ready in the background. Never counted as a failure."""
+    studio_wanted()
+    if VS_STATE["warm"] and studio_open():
+        return
+    VS_STATE["warm"] = False
+    if VS_WARMING.acquire(blocking=False):
+        try:
+            _thread.start_new_thread(_warm_and_release, ())
+        except Exception:
+            VS_WARMING.release()
+            raise
+    raise StudioResting("Studio is starting")
+
+
+def _warm_and_release():
+    try:
+        warm_studio()
+    finally:
+        VS_WARMING.release()
+
+
 # The PC can be reached on a fixed address through its named Cloudflare tunnel, as
 # https://hive.roccodoll.com/byob-kokoro/... (2026-12-03). Free quick tunnels get a new address on
 # every restart and Cloudflare refuses new ones for a while when asked too often (429), which left the
@@ -179,7 +232,7 @@ def vs_profile():
     return VS_PROFILE["id"]
 
 
-def vs_pcm(text, voice):
+def vs_pcm(text, voice, timeout=None):
     """int16 mono samples and sample rate for one piece of text from VoiceStudio (127.0.0.1 only)."""
     import io
     import urllib.request
@@ -194,7 +247,7 @@ def vs_pcm(text, voice):
         raise StudioResting("Studio is resting (slow or failing a moment ago)")
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=VS_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout or VS_TIMEOUT) as r:
             raw = r.read()
     except Exception as exc:  # noqa: BLE001
         VS_STATE["fails"] += 1
@@ -677,6 +730,8 @@ class Renderer:
         key = self.cache.key(text, voice)
         hit = self.cache.get(key)
         if hit:
+            if voice.startswith("vs_") and VS_STATE["warm"]:
+                studio_wanted()  # still listening with it: keep the engine open
             return hit, True
         with self.cache.lock:
             event = self.cache.inflight.get(key)
@@ -693,6 +748,8 @@ class Renderer:
             chunks = []
             sr = self.engine.sample_rate
             studio = voice.startswith("vs_")
+            if studio:
+                studio_gate()
             changes = []
             spoken = pronounce.fix(text, mode="studio" if studio else "kokoro", log=changes)
             if studio and changes:
@@ -747,6 +804,8 @@ class Renderer:
                 text, voice = self.prefetch_queue.pop(0)
             try:
                 self.render(text, voice)
+            except StudioResting:
+                self.prefetch_seen.discard(self.cache.key(text, voice))  # may be asked for again later
             except Exception as exc:  # noqa: BLE001
                 log("prefetch render failed: %s" % exc)
 
@@ -889,6 +948,7 @@ class Handler(BaseHTTPRequestHandler):
                 "studio_last_fail": VS_STATE["last_fail"],
                 "studio_last_error": VS_STATE["last_error"],
                 "studio_resting": time.time() < VS_STATE["cool_until"],
+                "studio_ready": bool(VS_STATE["warm"]),
             })
             return
 
@@ -999,15 +1059,19 @@ class Handler(BaseHTTPRequestHandler):
                         "device": self.engine.device})
 
 
-def warm_studio(tries=20, wait=30):
+def warm_studio(tries=None, wait=None):
     """Studio (VoiceStudio) loads its model on the first request, about 25 s, and the app used to give
     up on that first line. Ask it for one short line in the background as soon as it is up."""
     if not vs_key():
         return
-    for _ in range(tries):
+    wait = VS_WARM_WAIT if wait is None else wait
+    for _ in range(tries or VS_WARM_TRIES):
+        if not studio_open():
+            time.sleep(wait)
+            continue
         try:
             VS_STATE["cool_until"] = 0.0
-            vs_pcm("Ready.", "vs_default")
+            vs_pcm("Ready.", "vs_default", timeout=VS_WARM_TIMEOUT)
             VS_STATE["cool_until"] = 0.0  # the slow first load is expected: no rest for it
             log("Studio warmed up")
             return
@@ -1060,7 +1124,9 @@ def main():
 
     # Always the loopback address, never a choice: the Cloudflare tunnel runs on this PC and is the
     # only thing meant to reach the model, so nothing on the home network can find it either.
-    threading.Thread(target=warm_studio, daemon=True).start()
+    # Studio is not warmed here any more: its engine opens when a Studio line is asked for.
+    global VS_WANTED_FILE
+    VS_WANTED_FILE = os.path.join(args.data, "studio-wanted")
     httpd = VoiceServer((HOST, args.port), Handler)
     httpd.daemon_threads = True
     if not args.token:
