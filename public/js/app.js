@@ -2272,34 +2272,17 @@ const App = {
         if (typeof IDB !== 'undefined') {
           const mirror = await IDB.getLibraryMirror(userId);
           if (mirror && mirror.novels && mirror.novels.length > 0) {
-            this.novels = mirror.novels;
+            const saved = await Quick.get('library:' + userId);
+            const shelf = this.offlineShelf(mirror, (saved && saved.novels) || [], userId);
+            this.novels = shelf.novels;
             this.renderLibraryGrid();
-
-            let lastRead = null;
-            if (mirror.progress && mirror.progress.length > 0) {
-              const latest = [...mirror.progress].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))[0];
-              const book = mirror.novels.find(n => n.id === latest.novel_id);
-              const vol = (mirror.volumes || []).find(v => v.id === latest.volume_id);
-              const ch = (mirror.chapters || []).find(c => c.id === latest.chapter_id);
-              lastRead = {
-                novel_id: latest.novel_id,
-                novel_title: book ? book.title : 'Novel',
-                volume_title: vol ? vol.title : '',
-                volume_number: vol ? vol.volume_number : null,
-                chapter_title: ch ? ch.title : '',
-                chapter_index: ch ? ch.chapter_index : null,
-                chapter_global_index: ch ? (ch.global_index || ch.chapter_global_index) : null,
-                scroll_percent: latest.scroll_percent || 0,
-                cover_data: book ? book.cover_data : null
-              };
-            }
-            this.renderResumeHero(lastRead);
+            this.renderResumeHero(shelf.lastRead);
             this.updateMirrorStatus();
             this.updateOfflineBadges();
 
-            // If online, auto-restore missing novels to cloud
-            if (navigator.onLine && allowAutoRestore && userId && userId !== 'universal_device_mirror') {
-              const serverNovelIds = new Set((novelsData && novelsData.novels ? novelsData.novels : []).map(n => n.id));
+            // Only a server that answered can be missing books: one that is asleep or starting has simply not said yet
+            if (novelsData && navigator.onLine && allowAutoRestore && userId && userId !== 'universal_device_mirror') {
+              const serverNovelIds = new Set((novelsData.novels || []).map(n => n.id));
               const missingNovels = mirror.novels.filter(n => !serverNovelIds.has(n.id));
               if (missingNovels.length > 0) {
                 console.warn(`Auto-Shield: Server is missing ${missingNovels.length} novel(s) from device mirror. Restoring...`);
@@ -2395,6 +2378,62 @@ const App = {
     } catch (e) {
       console.warn('Error loading library:', e);
     }
+  },
+
+  // The library while the server is silent. The offline copy holds the bare books, so the chapter counts and places come
+  // from the last list the server sent, or are counted from the copy; reading done on this device since then wins.
+  offlineShelf(mirror, savedList, userId) {
+    const known = new Map(savedList.map(n => [n.id, n]));
+    const volumes = new Map((mirror.volumes || []).map(v => [v.id, v]));
+    const chapters = new Map((mirror.chapters || []).map(c => [c.id, c]));
+    const places = new Map((mirror.progress || []).map(p => [p.novel_id, p]));
+    const total = {}, vols = {};
+    for (const c of chapters.values()) total[c.novel_id] = (total[c.novel_id] || 0) + 1;
+    for (const v of volumes.values()) vols[v.novel_id] = (vols[v.novel_id] || 0) + 1;
+    const percent = (n, ch, inside) => {
+      const g = ch && (ch.global_index || ch.chapter_global_index);
+      return g && n.total_chapters ? Math.min(100, (g - 1 + (inside || 0) / 100) / n.total_chapters * 100) : 0;
+    };
+
+    let newest = null;
+    const novels = mirror.novels.map(book => {
+      const n = { ...(known.get(book.id) || {}), ...book };
+      n.total_chapters = n.total_chapters || total[n.id] || 0;
+      n.volume_count = n.volume_count || vols[n.id] || 1;
+      const p = places.get(n.id);
+      if (p && (p.updated_at || 0) > (n.last_read_at || 0)) {
+        const ch = chapters.get(p.chapter_id);
+        n.last_read_at = p.updated_at;
+        n.progress_chapter_id = p.chapter_id;
+        n.last_chapter_title = ch ? ch.title : '';
+        n.progress_overall_percent = percent(n, ch, p.scroll_percent);
+      }
+      const local = Storage.getLocalProgress(n.id, userId);
+      const here = !!(local && local.chapterId && (local.savedAt || 0) > (n.last_read_at || 0) * 1000);
+      const at = here ? local.savedAt : (n.last_read_at || 0) * 1000;
+      if (at > 0 && (!newest || at > newest.at)) newest = { at, n, chapterId: here ? local.chapterId : n.progress_chapter_id };
+      return n;
+    });
+    if (!newest) return { novels, lastRead: null };
+
+    const { n, chapterId } = newest;
+    const ch = chapters.get(chapterId);
+    const vol = ch && volumes.get(ch.volume_id);
+    const card = this.cardPlace(n);
+    return {
+      novels,
+      lastRead: {
+        novel_id: n.id,
+        novel_title: n.title,
+        volume_title: vol ? vol.title : '',
+        volume_number: vol ? vol.volume_number : null,
+        chapter_title: ch ? ch.title : card.lastReadTag.replace(/^Last: /, ''),
+        chapter_index: ch ? ch.chapter_index : null,
+        chapter_global_index: ch ? (ch.global_index || ch.chapter_global_index) : null,
+        progress_overall_percent: card.readPercent,
+        cover_data: n.cover_data || null
+      }
+    };
   },
 
   // Keeps the list (without covers) for the next launch's early picture

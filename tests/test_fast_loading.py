@@ -146,6 +146,14 @@ class FastClientTests(unittest.TestCase):
         self.assertEqual(res["noLocal"], server)
         self.assertEqual(res["neverRead"], {"readPercent": 0, "lastReadTag": "Not started"})
 
+    def test_library_keeps_counts_and_places_while_the_server_is_silent(self):
+        res = run("server-silent")
+        self.assertEqual(res["asleep"], {"restores": 0, "counts": [4, 250], "resume": "Book / 2 / Chapter 4 / 80",
+                                         "card": {"readPercent": 80, "lastReadTag": "Last: Chapter 4"}})
+        self.assertEqual(res["noSavedList"], {"restores": 0, "counts": [4, 0], "resume": "Book / 2 / Chapter 2 / 40",
+                                              "card": {"readPercent": 40, "lastReadTag": "Last: Chapter 2"}})
+        self.assertEqual(res["lostBooks"]["restores"], 1)
+
     def test_worker_checks_scripts_every_time_and_pictures_rarely(self):
         res = run("worker-assets")
         self.assertEqual(res, {"script": 3, "icon": 1, "mode": "no-cache"})

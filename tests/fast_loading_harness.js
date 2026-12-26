@@ -146,6 +146,37 @@ const scenarios = {
     };
   },
 
+  async 'server-silent'() {
+    const chapters = [1, 2, 3, 4].map(i => ({ id: 'c' + i, novel_id: 'n', volume_id: 'v', title: 'Chapter ' + i, global_index: i }));
+    const copy = {
+      novels: [{ id: 'n', title: 'Book' }, { id: 'm', title: 'Other' }], volumes: [{ id: 'v', novel_id: 'n', volume_number: 2 }], chapters,
+      progress: [{ novel_id: 'n', chapter_id: 'c2', scroll_percent: 60, updated_at: 5 }]
+    };
+    const known = [{ id: 'n', total_chapters: 4, volume_count: 1, last_chapter_title: 'Chapter 2', progress_overall_percent: 40, last_read_at: 5, progress_chapter_id: 'c2' },
+      { id: 'm', total_chapters: 250, volume_count: 3 }];
+    const visit = async (answer, savedList, local) => {
+      const seen = { restores: 0 };
+      const it = app({
+        Storage: { getUserId: () => 'u', getDeviceToken: () => '', getLocalProgress: (id) => id === 'n' ? local : null },
+        Quick: { get: async () => savedList ? { novels: savedList } : null, set: async () => true },
+        IDB: { getMirrorIndex: async () => null, getLibraryMirror: async () => copy },
+        fetch: async (url) => {
+          if (url === '/api/restore') { seen.restores++; return json({ success: false }); }
+          return answer ? json(url.startsWith('/api/novels') ? answer : { last_read: null }) : { ok: false, status: 503, json: async () => ({}) };
+        }
+      });
+      it.renderResumeHero = (r) => { seen.resume = r && [r.novel_title, r.volume_number, r.chapter_title, Math.round(r.progress_overall_percent)].join(' / '); };
+      await it.loadLibrary();
+      await settle();
+      return { ...seen, counts: it.novels.map(n => n.total_chapters), card: it.cardPlace(it.novels[0]) };
+    };
+    return {
+      asleep: await visit(null, known, { chapterId: 'c4', chapterTitle: 'Chapter 4', overallPercent: 80, scrollPercent: 20, savedAt: 9000 }),
+      noSavedList: await visit(null, null, null),
+      lostBooks: await visit({ novels: [] }, known, null)
+    };
+  },
+
   async 'worker-assets'() {
     const asked = [];
     const res = { status: 200, ok: true, clone() { return res; }, text: async () => 'x', arrayBuffer: async () => new ArrayBuffer(1) };

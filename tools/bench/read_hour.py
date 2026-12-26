@@ -358,6 +358,8 @@ class Person:
               const ch = /Last: Chapter (\\d+)/.exec(t), of = /(\\d+) Ch/i.exec(t.replace(/Chapter \\d+/g, '')), pc = /(\\d+)%/.exec(t); if (!ch || !of || !pc) return null;
               return +pc[1] < (ch[1] - 1) / of[1] * 100 - 1 || +pc[1] > ch[1] / of[1] * 100 + 1 ? t.slice(0, 120) : null }).filter(Boolean)""")
             if off: await s.wrong("a library card shows the wrong percent", off)
+            bare = await s.p.evaluate("[...document.querySelectorAll('.novel-card,.novel-card-list')].map(c => c.innerText.replace(/\\s+/g, ' ')).filter(t => /(^| )0 Ch/i.test(t)).map(t => t.slice(0, 60))")
+            if bare: await s.wrong("library cards say 0 chapters", bare)
         await s.read(s.book)
     async def add_book(s):
         s.note("add a book file and read it"); keep = s.book; await s.library(); await s.press("#uploadNovelBtn"); await s.wait(.6)
