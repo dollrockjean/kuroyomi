@@ -85,7 +85,13 @@ class Person:
         p.on("response", lambda x: x.status >= 400 and say(s.name, "answer", x.status, x.request.method, x.url[len(BASE):][:120]))
         async def dlg(d): say(s.name, "asks:", d.type, d.message[:160]); s.asked = d.message; await d.accept()
         p.on("dialog", lambda d: asyncio.ensure_future(dlg(d)))
-        await p.goto(BASE + "/", wait_until="commit"); await p.wait_for_selector(".novel-card,.novel-card-list", timeout=60000); await s.settled()
+        for go in range(4):  # a person whose library stays away for half a minute loads the page again
+            await p.goto(BASE + "/", wait_until="commit")
+            try: await p.wait_for_selector(".novel-card,.novel-card-list", timeout=30000); break
+            except Exception:
+                await s.wrong("the library did not come up within 30 s", f"try {go + 1}")
+                if go == 3: raise
+        await s.settled()
     async def look(s): return await s.p.evaluate(LOOK)
     async def wait(s, secs): await s.p.wait_for_timeout(int(secs * 1000))
     async def settled(s, cap=30):
@@ -297,6 +303,7 @@ class Person:
         if not await s.start("#readerAutoScrollBtn", "tabScroll", "#panelAutoScrollToggleBtn", "#quickSheetAutoScrollBtn"): return
         await s.wait(12); l = await s.look(); await s.shot("autoscroll")
         if l["ch"] == b["ch"] and l["y"] <= b["y"] + 40: await s.wrong("scroll by itself did not move", (b["y"], l["y"], l["over"]))
+        elif l["ch"] == b["ch"]: say(s.name, "scrolled by itself", l["y"] - b["y"], "px in about 12 s")
         try: await s.press("#autoscrollCloseBtn")
         except Exception as e: await s.wrong("could not close scroll by itself", str(e)[:200]); await s.p.evaluate("document.getElementById('autoscrollCloseBtn').click()")
         await s.wait(.6); y = (await s.look())["y"]; await s.wait(2)
@@ -364,7 +371,7 @@ async def main():
     srv = Server(); prof = [tempfile.mkdtemp(prefix="byobprof") for _ in "ab"]; res = {}
     try:
         async with async_playwright() as pw:
-            args = ["--mute-audio", "--autoplay-policy=no-user-gesture-required", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-background-networking", "--disable-sync", "--no-first-run"]
+            args = ["--disable-audio-output" if a.browser else "--mute-audio", "--autoplay-policy=no-user-gesture-required", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-background-networking", "--disable-sync", "--no-first-run"]
             kw = dict(headless=True, args=args, **({"executable_path": a.browser} if a.browser else {"channel": "msedge"}))
             c1 = await pw.chromium.launch_persistent_context(prof[0], viewport={"width": 390, "height": 844}, device_scale_factor=2, has_touch=True, is_mobile=True, **kw)
             c2 = await pw.chromium.launch_persistent_context(prof[1], viewport={"width": 1440, "height": 900}, **kw)
@@ -372,7 +379,9 @@ async def main():
                 await c.route("https://fonts.googleapis.com/**", lambda rt: rt.fulfill(status=200, content_type="text/css", body="/* */")); await c.add_init_script(INIT)
             A, B = Person("phone", c1, srv, True), Person("pc", c2, srv, False); end = T0 + a.minutes * 60
             async def life(s, book):
-                await s.open(); await s.shot("library"); await s.read(book); await s.shot("reader")
+                try: await s.open(); await s.shot("library"); await s.read(book); await s.shot("reader")
+                except Exception as e:  # a copy that does not even start must not idle for an hour beside the other one
+                    await s.wrong("DID NOT START, the test ends here", repr(e)[:300]); stop(True); extra.cancel(); raise
                 todo = ["looks", "listen", "leave_and_return", "chapters", "no_signal", "turn_phone", "autoscroll", "reload", "shelf", "add_book"]
                 if a.only: todo = a.only.split(",")
                 k = 0
@@ -395,6 +404,7 @@ async def main():
             r = await asyncio.gather(life(A, "nov_bench1"), life(B, "nov_bench2"), return_exceptions=True)
             for s, x in zip((A, B), r):
                 if isinstance(x, Exception): await s.wrong("the run broke", repr(x)[:300])
+            if extra.cancelled() or not all(hasattr(s, "book") for s in (A, B)): raise SystemExit("the test did not start: see the PROBLEM lines")
             await extra
             for s in (A, B):
                 await s.wait(3); await s.saved("end of the reading"); s.last = await s.look()

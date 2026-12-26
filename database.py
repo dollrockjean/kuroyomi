@@ -183,9 +183,10 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+    # No index on novels(user_id): with it the library query of 58.1 and older sorts every cover for every chapter and
+    # takes over a minute, so going back to an older version would show an empty library.
     # Without these every page turn and library load read the whole chapters table (tens of MB) from disk
     for name, target in [
-        ("idx_novels_user", "novels(user_id)"),
         ("idx_volumes_novel", "volumes(novel_id)"),
         ("idx_chapters_novel", "chapters(novel_id, global_index)"),
         ("idx_chapters_volume", "chapters(volume_id)"),

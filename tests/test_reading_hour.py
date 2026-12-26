@@ -52,6 +52,13 @@ class Reading(unittest.TestCase):
     def test_the_tap_that_opens_the_menu_does_not_close_it(self):
         self.assertEqual(run('tap'), {'opened': 1, 'sameTap': True, 'nextTap': False})
 
+    def test_scrolling_by_itself_keeps_its_speed_on_every_screen(self):
+        o = run('autoscroll')
+        for hz in ('at60', 'at120', 'at240'):
+            self.assertAlmostEqual(o[hz], 350, delta=2, msg=hz)
+        self.assertAlmostEqual(o['fast'], 1000, delta=2)
+        self.assertLess(o['afterLock'], 20)  # ten minutes with the phone locked must not skip ten minutes of text
+
     def test_titles_show_words_not_codes(self):
         self.assertEqual(run('titles'), {'tag': 'Vol. 1, Chap. 1: The Harbor & the Bell', 'plain': 'Tom & Jerry', 'none': '', 'same': 'A < B'})
 

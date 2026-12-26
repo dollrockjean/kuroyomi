@@ -122,11 +122,18 @@ const AutoScroll = {
     if (!this.isActive || this.isPaused || this._advancing) return;
 
     const now = performance.now();
-    const dt = (now - (this.lastFrameTime || now)) / 1000;
+    // A phone that was locked or a hidden tab draws no frames; the time away must not be scrolled past in one jump
+    const dt = Math.min((now - (this.lastFrameTime || now)) / 1000, 0.25);
     this.lastFrameTime = now;
 
-    const scrollDelta = this.speed * dt;
-    window.scrollBy(0, scrollDelta);
+    // The browser rounds each step to a whole pixel, so on a 120 Hz screen steps of 0.3 px never moved the page
+    // (and at 60 Hz 0.6 px became 1). Keep the rest and move only by whole pixels: the speed shown is the real one.
+    this._rest = (this._rest || 0) + this.speed * dt;
+    const step = Math.floor(this._rest);
+    if (step > 0) {
+      this._rest -= step;
+      window.scrollBy(0, step);
+    }
 
     // Check if reached bottom of document
     const scrollBottom = window.innerHeight + window.scrollY;

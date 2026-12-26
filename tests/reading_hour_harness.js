@@ -1,5 +1,5 @@
 // Runs the real reader.js and app.js pieces found broken while reading for an hour (2026-12-25), with browser stubs.
-// Usage: node reading_hour_harness.js turn|text|glide|tap|titles
+// Usage: node reading_hour_harness.js turn|text|glide|tap|titles|autoscroll
 'use strict';
 const fs = require('fs'), path = require('path'), vm = require('vm');
 const JS = path.join(__dirname, '..', 'public', 'js');
@@ -36,6 +36,16 @@ const load = (f, name) => vm.runInContext(fs.readFileSync(path.join(JS, f), 'utf
     win.innerWidth = 844; fire('resize'); out.wrapped = top(); await tick(700); out.sideways = top();
     win.innerWidth = 390; fire('resize'); await tick(700); out.back = top(); out.y = win.scrollY;
     fire('resize'); await tick(50); win.scrollTo(0, 3000); win.innerHeight = 700; fire('resize'); await tick(400); out.barSlide = win.scrollY;
+  } else if (process.argv[2] === 'autoscroll') {
+    load('autoscroll.js', 'AutoScroll');
+    const A = ctx.AutoScroll;
+    let now = 0, frame = null;
+    ctx.performance = { now: () => now }; ctx.requestAnimationFrame = f => { frame = f; return 1; }; ctx.cancelAnimationFrame = () => { frame = null; };
+    ctx.document.documentElement.scrollHeight = 1e6;
+    ctx.scrollBy = (x, y) => { ctx.scrollY += Math.round(y); };  // what Chromium does with a part of a pixel
+    const run = (hz, speed) => { ctx.scrollY = 0; A.start(speed); for (let i = 0; i < hz * 10; i++) { now += 1000 / hz; frame(); } const y = ctx.scrollY; A.stop(); return y; };
+    out.at60 = run(60, 35); out.at120 = run(120, 35); out.at240 = run(240, 35); out.fast = run(120, 100);
+    ctx.scrollY = 0; A.start(35); now += 600000; frame(); out.afterLock = ctx.scrollY; A.stop();
   } else if (process.argv[2] === 'text') {
     load('reader.js', 'Reader');
     const R = ctx.Reader;
