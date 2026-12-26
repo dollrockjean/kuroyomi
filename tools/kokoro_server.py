@@ -23,6 +23,7 @@ prefetches the next paragraphs so almost every request is a cache hit and costs 
 Standard library plus kokoro-onnx, onnxruntime-gpu, lameenc, numpy. No network calls, no accounts.
 Run: python kokoro_server.py [--port 8766] [--models DIR] [--cpu] [--token SECRET]
 """
+import _thread
 import argparse
 import collections
 import hashlib
@@ -1016,6 +1017,16 @@ def warm_studio(tries=20, wait=30):
             time.sleep(wait)
 
 
+class VoiceServer(ThreadingHTTPServer):
+    """Python's own version waits, with no time limit, for each new thread to say it has started. On
+    2026-12-25 the PC ran out of memory for a moment, one thread died before it could say so, and the
+    voice stayed open but answered nobody for hours. This starts the thread without that wait: a
+    moment without memory now costs one request, not the whole voice."""
+
+    def process_request(self, request, client_address):
+        _thread.start_new_thread(self.process_request_thread, (request, client_address))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=int(os.environ.get("KOKORO_PORT", DEFAULT_PORT)))
@@ -1050,7 +1061,7 @@ def main():
     # Always the loopback address, never a choice: the Cloudflare tunnel runs on this PC and is the
     # only thing meant to reach the model, so nothing on the home network can find it either.
     threading.Thread(target=warm_studio, daemon=True).start()
-    httpd = ThreadingHTTPServer((HOST, args.port), Handler)
+    httpd = VoiceServer((HOST, args.port), Handler)
     httpd.daemon_threads = True
     if not args.token:
         log("WARNING: no key given, so anything that can reach this port can use the graphics card")
