@@ -387,6 +387,7 @@ const Reader = {
     let wheelTimer = null;
     let wheelTopTimer = null;
     window.addEventListener('wheel', (e) => {
+      this._lastWheelAt = Date.now();
       if (document.getElementById('readerView').style.display === 'none') return;
       const scrollY = window.scrollY || window.pageYOffset;
       const docHeight = document.documentElement.scrollHeight;
@@ -542,24 +543,29 @@ const Reader = {
 
   // The finger that pulled the next chapter in often leaves the page still gliding, and a saved chapter opens at once,
   // so the glide used to carry on past its first lines. Hold the top until the glide is over or a finger comes down.
-  // A mouse wheel that is still being turned is part of the same pull: it counts as new only after half a second
-  // and a short rest.
+  // A mouse wheel that is still being turned is part of the same pull, also on a slow computer where its steps come
+  // in late: it counts as new only after half a second and a short rest. Never longer than a second and a half.
   holdChapterTop() {
-    const from = Date.now(), until = from + 900;
-    let lastWheel = 0;
+    const from = Date.now(), REST = 250;
+    let lastWheel = Math.max(from - REST, this._lastWheelAt || 0), ended = false;
     const wheel = () => {
-      const now = Date.now(), rested = now - lastWheel > 150;
+      const now = Date.now(), rested = now - lastWheel > REST;
       lastWheel = now;
       if (now - from > 500 && rested) end();
     };
-    const hold = () => { if (Date.now() < until && window.scrollY > 0) window.scrollTo(0, 0); };
+    const hold = () => { if (!ended && window.scrollY > 0) window.scrollTo(0, 0); };
     const end = () => {
+      ended = true;
       clearTimeout(timer);
       window.removeEventListener('scroll', hold);
       window.removeEventListener('wheel', wheel);
       ['touchstart', 'keydown'].forEach(t => window.removeEventListener(t, end));
     };
-    const timer = setTimeout(end, 900);
+    const due = () => {
+      const now = Date.now(), left = Math.min(lastWheel + REST, from + 1500) - now;
+      if (left > 0) timer = setTimeout(due, left); else end();
+    };
+    let timer = setTimeout(due, 900);
     window.addEventListener('scroll', hold, { passive: true });
     window.addEventListener('wheel', wheel, { passive: true });
     ['touchstart', 'keydown'].forEach(t => window.addEventListener(t, end, { passive: true }));
@@ -966,7 +972,7 @@ const Reader = {
         });
       } else {
         window.scrollTo(0, 0);
-        if (!isTtsAdvance && Date.now() - (this._pulledAt || 0) < 1500) this.holdChapterTop();
+        if (!isTtsAdvance && (Date.now() - (this._pulledAt || 0) < 1500 || Date.now() - (this._lastWheelAt || 0) < 250)) this.holdChapterTop();
         this.saveCurrentProgress(0, 0, true);
       }
 

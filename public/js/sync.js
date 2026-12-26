@@ -368,6 +368,7 @@ const SyncService = {
           // The server answered but did not take the save (error page, 500, JSON without success): keep it, like a network error
           console.warn('Progress save not accepted, queuing offline:', record.novel_id, 'HTTP', res.status);
           Storage.queueOfflineProgress(record);
+          this.retryQueueSoon();
           this.updateStatus('offline', 'LOCAL ONLY');
           return;
         }
@@ -397,11 +398,25 @@ const SyncService = {
       }).catch(e => {
         console.warn('Progress cloud sync error, queuing offline:', e);
         Storage.queueOfflineProgress(record);
+        this.retryQueueSoon();
         this.updateStatus('offline', 'LOCAL ONLY');
       });
     } catch (e) {
       Storage.queueOfflineProgress(record);
+      this.retryQueueSoon();
     }
+  },
+
+  // A place that could not be sent (the server asleep, the signal just back) used to wait for the next page turn, so
+  // a reader who put the phone down there left the old place on the server. Try again by itself: 5 s, 10 s ... 60 s.
+  retryQueueSoon() {
+    if (this._queueRetry) return;
+    const wait = this._queueWait || 5000;
+    this._queueWait = Math.min(wait * 2, 60000);
+    this._queueRetry = setTimeout(() => {
+      this._queueRetry = null;
+      if (navigator.onLine) this.flushOfflineQueue(); // without a signal the 'online' event sends it
+    }, wait);
   },
 
   // A save the server refused as stale: the server holds a newer spot. Local still carries this device's own clock
@@ -428,6 +443,7 @@ const SyncService = {
     this._flushingQueue = true;
     let syncedCount = 0;
     const failed = [];
+    let retry = false;
     try {
       const activeUid = this.currentUserId || (window.Storage && Storage.getUserId()) || 'guest';
       for (const record of queue) {
@@ -454,6 +470,9 @@ const SyncService = {
             continue;
           }
           if (!(data && data.success)) {
+            retry = true;
+            // Asleep or restarting (502, 503, 504): that is not the server refusing this place, so no strike.
+            if ([502, 503, 504].includes(res.status)) { failed.push(record); continue; }
             // The server answered but would not take it. Count the strike; a record it never takes must not wait forever.
             record.tries = (record.tries || 0) + 1;
             if (record.tries >= 8) {
@@ -483,6 +502,7 @@ const SyncService = {
         } catch (e) {
           console.warn('Error syncing queued offline progress:', e);
           failed.push(record);
+          retry = true;
         }
       }
     } finally {
@@ -503,6 +523,8 @@ const SyncService = {
     } else {
       Storage.clearOfflineProgressQueue();
     }
+    if (keep.size === 0 || syncedCount > 0) this._queueWait = 0;
+    if (keep.size > 0 && (retry || arrivedMeanwhile.length)) this.retryQueueSoon();
 
     if (syncedCount > 0) {
       this.updateStatus('synced', 'SYNCED');

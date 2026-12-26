@@ -379,6 +379,37 @@ const scenarios = {
     return { left, tries, warned: warns.some(w => w.includes('n') && w.includes('500')) };
   },
 
+  // A place the sleeping server did not take is sent again by itself, without another page turn and without strikes.
+  async 'queue-retry'() {
+    const mode = process.argv[3]; // asleep | network | missing | offline
+    const timers = [];
+    const ctx = makeContext([['storage.js', 'Storage'], ['sync.js', 'SyncService']], {
+      setTimeout: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; },
+      clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
+    });
+    let up = false, posts = 0;
+    ctx.fetch = async () => {
+      posts++;
+      if (up) return jsonRes({ success: true, updated_at: 5 });
+      if (mode === 'network') throw new TypeError('Failed to fetch');
+      if (mode === 'missing') return { ok: false, status: 404, json: async () => ({ missing: true }) };
+      return { ok: false, status: 503, json: async () => { throw new Error('html'); } };
+    };
+    const S = ctx.Storage, Sync = ctx.SyncService;
+    Sync.currentUserId = 'u1';
+    Sync.lastPendingProgress = { user_id: 'u1', novel_id: 'n', chapter_id: 'c9', paragraph_index: 1, scroll_percent: 1, seq: 1, client_ts: 1 };
+    Sync.flushPendingSync();
+    await tick(5);
+    const waits = [];
+    const fire = async () => { const i = timers.findIndex(t => t.ms !== 15000); if (i < 0) return false; const [t] = timers.splice(i, 1); waits.push(t.ms); t.fn(); await tick(5); return true; };
+    if (mode === 'offline') { ctx.navigator.onLine = false; await fire(); return { posts, waits, armed: timers.some(t => t.ms !== 15000), queued: S.getOfflineProgressQueue().length }; }
+    for (let i = 0; i < 9; i++) await fire();
+    const q = S.getOfflineProgressQueue();
+    const during = { queued: q.length, tries: (q[0] || {}).tries || 0, armed: timers.filter(t => t.ms !== 15000).length };
+    up = true; await fire();
+    return { waits, during, after: S.getOfflineProgressQueue().length, armedAfter: timers.filter(t => t.ms !== 15000).length, nextWait: Sync._queueWait || 0 };
+  },
+
   // The pause timeout must not resume the loop while the chapter-end handler is still waiting.
   async 'autoscroll-advance'() {
     let callbackCalls = 0;

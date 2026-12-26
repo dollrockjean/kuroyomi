@@ -70,6 +70,10 @@ const load = (f, name) => vm.runInContext(fs.readFileSync(path.join(JS, f), 'utf
     win.scrollTo(0, 0); R.holdChapterTop(); out.wheel = 0;
     for (let k = 0; k < 6; k++) { fire('wheel'); win.scrollTo(0, win.scrollY + 100); out.wheel = Math.max(out.wheel, win.scrollY); await tick(30); }
     await tick(420); fire('wheel'); win.scrollTo(0, 100); out.wheelAgain = win.scrollY;
+    // a busy computer: the steps of the same turn come in late and far apart, past the first 900 ms
+    win.scrollTo(0, 0); R._lastWheelAt = Date.now(); R.holdChapterTop(); out.slowWheel = 0;
+    for (let k = 0; k < 6; k++) { await tick(190); fire('wheel'); win.scrollTo(0, win.scrollY + 100); out.slowWheel = Math.max(out.slowWheel, win.scrollY); }
+    for (let k = 0; k < 4; k++) { await tick(120); fire('wheel'); } win.scrollTo(0, 100); out.longWheel = win.scrollY;  // but never held for good
   } else if (process.argv[2] === 'tap') {
     load('reader.js', 'Reader');
     const body = {}, wrapper = { addEventListener: (t, f) => { body[t] = f; }, contains: () => false }; ids.readerBodyWrapper = wrapper;

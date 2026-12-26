@@ -132,6 +132,18 @@ class ReaderSyncAuditTests(unittest.TestCase):
                 self.assertEqual(res["left"], [1] * 10)
                 self.assertEqual(res["tries"], [0] * 10)
 
+    def test_a_place_the_sleeping_server_missed_is_sent_again_by_itself(self):
+        for mode in ("asleep", "network"):
+            with self.subTest(mode=mode):
+                res = run("queue-retry", mode)
+                self.assertEqual(res["waits"][:6], [5000, 10000, 20000, 40000, 60000, 60000])
+                self.assertEqual(res["during"], {"queued": 1, "tries": 0, "armed": 1})
+                self.assertEqual((res["after"], res["armedAfter"], res["nextWait"]), (0, 0, 0))
+
+    def test_no_retry_clock_for_a_missing_book_or_without_a_signal(self):
+        self.assertEqual(run("queue-retry", "missing")["waits"], [])
+        self.assertEqual(run("queue-retry", "offline"), {"posts": 1, "waits": [5000], "armed": False, "queued": 1})
+
     def test_autoscroll_pause_timer_cannot_advance_the_chapter_twice(self):
         res = run("autoscroll-advance")
         self.assertEqual(res["scheduledAfterResume"], 1)

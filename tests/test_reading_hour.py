@@ -47,7 +47,7 @@ class Reading(unittest.TestCase):
         self.assertEqual((o['gives'], o['top'], o['library']), (7, 0, 5000))
 
     def test_a_new_chapter_starts_at_its_first_line_after_a_pull(self):
-        self.assertEqual(run('glide'), {'glide': 0, 'finger': 200, 'later': 300, 'wheel': 0, 'wheelAgain': 100})
+        self.assertEqual(run('glide'), {'glide': 0, 'finger': 200, 'later': 300, 'wheel': 0, 'wheelAgain': 100, 'slowWheel': 0, 'longWheel': 100})
 
     def test_the_tap_that_opens_the_menu_does_not_close_it(self):
         self.assertEqual(run('tap'), {'opened': 1, 'sameTap': True, 'nextTap': False})
