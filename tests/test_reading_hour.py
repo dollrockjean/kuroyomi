@@ -76,6 +76,11 @@ class Looks(unittest.TestCase):
     def test_the_last_chapter_offers_no_next_button(self):
         self.assertIn("setProperty('display', 'none', 'important')", text('public', 'js', 'reader.js'))
 
+    def test_a_note_never_blocks_the_menu_tabs(self):
+        note = re.search(r'\n\.toast \{(.*?)\}', text('public', 'css', 'brutalist.css'), re.S).group(1)
+        self.assertIn('pointer-events: none', note)
+        self.assertIn('.drawer.master-panel.open ~ .toast-container', text('public', 'css', 'refresh.css'))
+
     def test_page_and_offline_copy_ask_for_the_same_files(self):
         v = re.search(r"ASSET_VERSION = '([^']+)'", text('public', 'sw.js')).group(1)
         self.assertEqual(set(re.findall(r'\.(?:js|css)\?v=([\d.]+)', text('public', 'index.html'))), {v})

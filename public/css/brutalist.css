@@ -2251,7 +2251,7 @@ body.reading-mode .main-content {
   font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 500;
-  pointer-events: auto;
+  pointer-events: none; /* a note has nothing to press: taps go to what is under it */
   animation: slideIn 0.2s ease;
 }
 

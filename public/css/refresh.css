@@ -760,6 +760,13 @@ body {
   right: calc(18px + var(--safe-right));
 }
 
+/* PC: with the menu open, notes show beside it, not over its tabs */
+@media (min-width: 900px) {
+  .drawer.master-panel.open ~ .toast-container {
+    right: calc(458px + var(--safe-right));
+  }
+}
+
 .app-version-tag {
   left: calc(12px + var(--safe-left));
 }
