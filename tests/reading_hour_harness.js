@@ -67,6 +67,9 @@ const load = (f, name) => vm.runInContext(fs.readFileSync(path.join(JS, f), 'utf
     R.holdChapterTop(); win.scrollTo(0, 180); out.glide = win.scrollY;
     fire('touchstart'); win.scrollTo(0, 200); out.finger = win.scrollY;
     win.scrollTo(0, 0); R.holdChapterTop(); await tick(1000); win.scrollTo(0, 300); out.later = win.scrollY;
+    win.scrollTo(0, 0); R.holdChapterTop(); out.wheel = 0;
+    for (let k = 0; k < 6; k++) { fire('wheel'); win.scrollTo(0, win.scrollY + 100); out.wheel = Math.max(out.wheel, win.scrollY); await tick(30); }
+    await tick(420); fire('wheel'); win.scrollTo(0, 100); out.wheelAgain = win.scrollY;
   } else if (process.argv[2] === 'tap') {
     load('reader.js', 'Reader');
     const body = {}, wrapper = { addEventListener: (t, f) => { body[t] = f; }, contains: () => false }; ids.readerBodyWrapper = wrapper;

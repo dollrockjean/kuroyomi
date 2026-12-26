@@ -49,6 +49,12 @@ LOOK = """() => { const c = document.getElementById('readerContent'), o = docume
 INIT = """(() => { if (!location.href.startsWith('http') || localStorage.getItem('hour_test')) return; localStorage.setItem('hour_test', '1');
   localStorage.setItem('byob_device_token', 'bench_device'); localStorage.setItem('byob_sync_key', 'BENCH-0000-TEST'); })();"""
 
+GAPS = """() => { clearInterval(window.__gapT); const g = window.__gaps = {list: [], heard: 0}; let t = -1, src = '', still = performance.now(), last = still, begun = false;
+  window.__gapT = setInterval(() => { const n = performance.now(), E = window.TTSEngine, a = E && E.audioElement; if (!E.isPlaying || E.isPaused) { still = last = n; return; }
+    const c = a ? a.currentTime : 0, moves = a && !a.paused && !a.ended && !a.loop && (c !== t || a.src !== src); t = c; src = a ? a.src : '';
+    if (moves) { if (begun && last - still > 250) g.list.push([Math.round(last - still), E.currentIndex]); begun = true; still = n; g.heard += n - last; } last = n; }, 20);
+  window.__gapEnd = () => { if (last - still > 250) g.list.push([Math.round(last - still), TTSEngine.currentIndex]); }; }"""
+
 def epub():
     """A small real book with the things real files hold: quotes, italics, a scene break, a list, odd names."""
     ch = lambda n: ('<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>c</title></head><body>'
@@ -92,6 +98,12 @@ class Person:
                 await s.wrong("the library did not come up within 30 s", f"try {go + 1}")
                 if go == 3: raise
         await s.settled()
+    async def memory(s, when):
+        """What the page still holds after a clean-up: words and code in MB, elements, and things that listen for taps."""
+        await s.cdp.send("HeapProfiler.collectGarbage"); await s.cdp.send("Performance.enable")
+        m = {x["name"]: x["value"] for x in (await s.cdp.send("Performance.getMetrics"))["metrics"]}
+        r = [round((time.time() - T0) / 60, 1), s.pages, round(m["JSHeapUsedSize"] / 1e6, 1), int(m["Nodes"]), int(m["JSEventListeners"])]
+        s.mem = getattr(s, "mem", []) + [r]; say(s.name, "memory", when, "(minute, pages, MB, elements, listeners)", r)
     async def look(s): return await s.p.evaluate(LOOK)
     async def wait(s, secs): await s.p.wait_for_timeout(int(secs * 1000))
     async def settled(s, cap=30):
@@ -277,7 +289,9 @@ class Person:
             await s.wait(.1)
         else: await s.wrong("no sound within 20 s of pressing play", l); return
         s.sound = getattr(s, "sound", []) + [round(time.time() - t, 1)]; i0 = l["tts"]["i"]
-        await s.wait(min(45, a.dwell * 5)); await s.shot("listening"); l = await s.look()
+        await s.p.evaluate(GAPS); await s.wait(45 if a.minutes > 20 else max(15, min(45, a.dwell * 5)))
+        g = await s.p.evaluate("(clearInterval(window.__gapT), window.__gapEnd(), window.__gaps)"); s.gaps = getattr(s, "gaps", []) + [g["list"]]; s.heard = getattr(s, "heard", 0) + g["heard"] / 1000
+        say(s.name, "voice: silences over 0.25 s while reading aloud (ms, line)", g["list"], "in", round(g["heard"] / 1000), "s heard"); await s.shot("listening"); l = await s.look()
         if l["ch"] == b["ch"] and l["tts"]["i"] <= i0: await s.wrong("reading aloud is stuck on one line", (i0, l["tts"]))
         for sel, test, txt in ((("#ttsMobilePlayPauseBtn", "#ttsPlayPauseBtn", "#modalPlayPauseBtn"), lambda x, y: y["paused"] or not y["on"], "pause"), (("#ttsMobilePlayPauseBtn", "#ttsPlayPauseBtn", "#modalPlayPauseBtn"), lambda x, y: y["on"] and not y["paused"], "play again")):
             x = await s.look(); hit = False
@@ -379,7 +393,7 @@ async def main():
                 await c.route("https://fonts.googleapis.com/**", lambda rt: rt.fulfill(status=200, content_type="text/css", body="/* */")); await c.add_init_script(INIT)
             A, B = Person("phone", c1, srv, True), Person("pc", c2, srv, False); end = T0 + a.minutes * 60
             async def life(s, book):
-                try: await s.open(); await s.shot("library"); await s.read(book); await s.shot("reader")
+                try: await s.open(); await s.shot("library"); await s.read(book); await s.shot("reader"); await s.memory("at the start")
                 except Exception as e:  # a copy that does not even start must not idle for an hour beside the other one
                     await s.wrong("DID NOT START, the test ends here", repr(e)[:300]); stop(True); extra.cancel(); raise
                 todo = ["looks", "listen", "leave_and_return", "chapters", "no_signal", "turn_phone", "autoscroll", "reload", "shelf", "add_book"]
@@ -390,6 +404,7 @@ async def main():
                         await s.page()
                         if s.stop: return
                     job = todo[k % len(todo)]; k += 1
+                    if k % 5 == 0: await s.memory("on the way")
                     if job == "add_book" and s.did.get("add a book file and read it"): continue
                     try: await getattr(s, job)()
                     except Exception as e:
@@ -407,11 +422,11 @@ async def main():
             if extra.cancelled() or not all(hasattr(s, "book") for s in (A, B)): raise SystemExit("the test did not start: see the PROBLEM lines")
             await extra
             for s in (A, B):
-                await s.wait(3); await s.saved("end of the reading"); s.last = await s.look()
+                await s.wait(3); await s.saved("end of the reading"); s.last = await s.look(); await s.memory("at the end")
             for s, o, theirs in ((A, B, B.book), (B, A, A.book)):
                 say(s.name, "- picks up the other device's book"); await s.library(); await s.wait(35); l = await s.read(theirs)
                 if not l or l["ch"] != o.last["ch"] or abs((l["pid"] or 0) - (o.last["pid"] or 0)) > 1: await s.wrong("the other device's place did not arrive", {"there": (o.last["ch"], o.last["pid"]), "here": l and (l["ch"], l["pid"])})
-            for s in (A, B): res[s.name] = {"pages": s.pages, "did": s.did, "problems": s.bad, "turn_s": getattr(s, "turns", []), "first_sound_s": getattr(s, "sound", [])}
+            for s in (A, B): res[s.name] = {"pages": s.pages, "did": s.did, "problems": s.bad, "turn_s": getattr(s, "turns", []), "first_sound_s": getattr(s, "sound", []), "memory": getattr(s, "mem", []), "voice_gaps_ms": getattr(s, "gaps", []), "voice_heard_s": round(getattr(s, "heard", 0))}
             rows = srv.rows(); res["server"] = {"requests": len(rows), "failed": [q for q in rows if q["s"] >= 400][:40]}
             await c1.close(); await c2.close()
     finally:

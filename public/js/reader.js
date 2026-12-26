@@ -413,6 +413,7 @@ const Reader = {
               botInd.classList.remove('armed');
               botInd.style.opacity = '0';
             }
+            this._pulledAt = Date.now();
             this.loadNextChapter();
           } else {
             wheelAtBottomCount = 0;
@@ -541,17 +542,27 @@ const Reader = {
 
   // The finger that pulled the next chapter in often leaves the page still gliding, and a saved chapter opens at once,
   // so the glide used to carry on past its first lines. Hold the top until the glide is over or a finger comes down.
+  // A mouse wheel that is still being turned is part of the same pull: it counts as new only after half a second
+  // and a short rest.
   holdChapterTop() {
-    const until = Date.now() + 900;
+    const from = Date.now(), until = from + 900;
+    let lastWheel = 0;
+    const wheel = () => {
+      const now = Date.now(), rested = now - lastWheel > 150;
+      lastWheel = now;
+      if (now - from > 500 && rested) end();
+    };
     const hold = () => { if (Date.now() < until && window.scrollY > 0) window.scrollTo(0, 0); };
     const end = () => {
       clearTimeout(timer);
       window.removeEventListener('scroll', hold);
-      ['touchstart', 'wheel', 'keydown'].forEach(t => window.removeEventListener(t, end));
+      window.removeEventListener('wheel', wheel);
+      ['touchstart', 'keydown'].forEach(t => window.removeEventListener(t, end));
     };
     const timer = setTimeout(end, 900);
     window.addEventListener('scroll', hold, { passive: true });
-    ['touchstart', 'wheel', 'keydown'].forEach(t => window.addEventListener(t, end, { passive: true }));
+    window.addEventListener('wheel', wheel, { passive: true });
+    ['touchstart', 'keydown'].forEach(t => window.addEventListener(t, end, { passive: true }));
   },
 
   toggleControls() {
