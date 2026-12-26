@@ -1,5 +1,5 @@
 // Runs the real reader.js and app.js pieces found broken while reading for an hour (2026-12-25), with browser stubs.
-// Usage: node reading_hour_harness.js turn|tap|titles
+// Usage: node reading_hour_harness.js turn|text|glide|tap|titles
 'use strict';
 const fs = require('fs'), path = require('path'), vm = require('vm');
 const JS = path.join(__dirname, '..', 'public', 'js');
@@ -7,7 +7,7 @@ const tick = ms => new Promise(r => setTimeout(r, ms));
 const on = {}, add = (t, f) => { (on[t] = on[t] || []).push(f); };
 const fire = (t, e) => (on[t] || []).forEach(f => f(e || {}));
 const ids = {};
-const win = { innerWidth: 390, innerHeight: 844, scrollY: 0, scrollTo(x, y) { ctx.scrollY = win.scrollY = y; fire('scroll'); }, addEventListener: add };
+const win = { innerWidth: 390, innerHeight: 844, scrollY: 0, scrollTo(x, y) { ctx.scrollY = win.scrollY = typeof x === 'object' ? x.top : y; fire('scroll'); }, addEventListener: add, removeEventListener: (t, f) => { on[t] = (on[t] || []).filter(g => g !== f); } };
 const decode = s => s.replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
 const ctx = Object.assign(win, {
   console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, setInterval() {}, clearInterval() {}, Date, Math, Map, Set,
@@ -36,6 +36,27 @@ const load = (f, name) => vm.runInContext(fs.readFileSync(path.join(JS, f), 'utf
     win.innerWidth = 844; fire('resize'); out.wrapped = top(); await tick(700); out.sideways = top();
     win.innerWidth = 390; fire('resize'); await tick(700); out.back = top(); out.y = win.scrollY;
     fire('resize'); await tick(50); win.scrollTo(0, 3000); win.innerHeight = 700; fire('resize'); await tick(400); out.barSlide = win.scrollY;
+  } else if (process.argv[2] === 'text') {
+    load('reader.js', 'Reader');
+    const R = ctx.Reader;
+    let tall = 300, paras;
+    const draw = () => { (paras || []).forEach(p => { p.isConnected = false; }); paras = [...Array(100).keys()].map(i => ({ i, isConnected: true, getBoundingClientRect: () => ({ top: i * tall - win.scrollY, height: tall, bottom: (i + 1) * tall - win.scrollY, width: 390 }) })); };
+    draw(); ctx.document.querySelectorAll = () => paras;
+    ids.readerView = { style: { display: 'block' } };
+    R.currentChapter = { id: 'c' }; R.getTopInset = () => 0;
+    R.getTopVisibleParagraph = () => { const el = paras.find(p => p.getBoundingClientRect().bottom > 4); return { el, index: el.i, pid: el.i }; };
+    const place = () => { const { el } = R.getTopVisibleParagraph(), b = el.getBoundingClientRect(); return [el.i, Math.round((4 - b.top) / b.height * 100)]; };
+    win.scrollTo(0, 20 * 300 + 90); out.before = place();
+    out.gives = R.keepLineWhile(() => { tall = 420; return 7; }); out.bigger = place();
+    R.keepLineWhile(() => { tall = 260; draw(); }); out.redrawn = place();
+    win.scrollTo(0, 0); R.keepLineWhile(() => { tall = 420; }); out.top = win.scrollY;
+    ids.readerView.style.display = 'none'; win.scrollTo(0, 5000); R.keepLineWhile(() => { tall = 200; }); out.library = win.scrollY;
+  } else if (process.argv[2] === 'glide') {
+    load('reader.js', 'Reader');
+    const R = ctx.Reader;
+    R.holdChapterTop(); win.scrollTo(0, 180); out.glide = win.scrollY;
+    fire('touchstart'); win.scrollTo(0, 200); out.finger = win.scrollY;
+    win.scrollTo(0, 0); R.holdChapterTop(); await tick(1000); win.scrollTo(0, 300); out.later = win.scrollY;
   } else if (process.argv[2] === 'tap') {
     load('reader.js', 'Reader');
     const body = {}, wrapper = { addEventListener: (t, f) => { body[t] = f; }, contains: () => false }; ids.readerBodyWrapper = wrapper;

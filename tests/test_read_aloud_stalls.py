@@ -71,6 +71,14 @@ class ReadAloudStallTests(unittest.TestCase):
         self.assertGreaterEqual(r["fetchCount"], 2)
         self.assertTrue(r["stillPlaying"])
 
+    def test_a_server_restart_keeps_the_line_and_carries_on(self):
+        """A 40 second restart lost three lines and then stopped the voice (hour-long read, 2026-12-25)."""
+        for scenario in ("server-away", "server-away-hidden"):
+            with self.subTest(scenario):
+                r = run(scenario)
+                self.assertEqual(r["whileAway"], {"index": 0, "isPaused": False}, r["events"])
+                self.assertEqual(r["after"], {"index": 0, "isPaused": False, "isPlaying": True, "sound": True}, r["events"])
+
     def test_a_play_that_never_starts_is_timed_out(self):
         r = run("play-hangs")
         self.assertEqual(r["afterTimeout"], 1)

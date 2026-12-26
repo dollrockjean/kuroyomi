@@ -756,10 +756,6 @@ body {
   padding-right: var(--safe-right);
 }
 
-.floating-quick-menu-btn {
-  right: calc(20px + var(--safe-right));
-}
-
 .toast-container {
   right: calc(18px + var(--safe-right));
 }

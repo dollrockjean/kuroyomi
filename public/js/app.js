@@ -512,10 +512,6 @@ const App = {
       e.stopPropagation();
       this.toggleMasterPanel('tabChapters');
     });
-    document.getElementById('floatingQuickMenuBtn').addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.toggleMasterPanel('tabChapters');
-    });
 
     const chTitleBtn = document.getElementById('readerChapterTitle');
     if (chTitleBtn) {
@@ -1074,10 +1070,8 @@ const App = {
 
     // Hide floating action buttons and top bar so they never overlap or clash with the sheet
     const floatBar = document.getElementById('readerFloatingBar');
-    const floatBtn = document.getElementById('floatingQuickMenuBtn');
     const topBar = document.getElementById('readerTopBar');
     if (floatBar) floatBar.style.display = 'none';
-    if (floatBtn) floatBtn.style.display = 'none';
     if (topBar) topBar.classList.add('minimized');
 
     sheet.classList.add('open');
@@ -1097,9 +1091,7 @@ const App = {
 
     // Restore floating controls smoothly
     const floatBar = document.getElementById('readerFloatingBar');
-    const floatBtn = document.getElementById('floatingQuickMenuBtn');
     if (floatBar) floatBar.style.display = '';
-    if (floatBtn) floatBtn.style.display = '';
   },
 
   toggleMobileQuickSheet() {
@@ -1573,18 +1565,22 @@ const App = {
 
     // 1. Theme
     doc.setAttribute('data-theme', cur.theme || 'monochrome-dark');
-    // 2. Font family
-    doc.setAttribute('data-font', cur.font_family || 'times');
-    // 3. Content width
-    doc.setAttribute('data-width', cur.content_width || 'normal');
-    // 3.5 Margin Mode (Edge, Compact, Relaxed)
     const marginMode = cur.margin_width || 'edge';
-    doc.setAttribute('data-margin', marginMode);
-
-    // 4. Font size, Line height & Letter spacing
-    doc.style.setProperty('--reader-font-size', `${cur.font_size || 19}px`);
-    doc.style.setProperty('--reader-line-height', `${cur.line_height || 1.85}`);
-    doc.style.setProperty('--reader-letter-spacing', `${cur.letter_spacing || 0}px`);
+    const setText = () => {
+      // 2. Font family
+      doc.setAttribute('data-font', cur.font_family || 'times');
+      // 3. Content width
+      doc.setAttribute('data-width', cur.content_width || 'normal');
+      // 3.5 Margin Mode (Edge, Compact, Relaxed)
+      doc.setAttribute('data-margin', marginMode);
+      // 4. Font size, Line height & Letter spacing
+      doc.style.setProperty('--reader-font-size', `${cur.font_size || 19}px`);
+      doc.style.setProperty('--reader-line-height', `${cur.line_height || 1.85}`);
+      doc.style.setProperty('--reader-letter-spacing', `${cur.letter_spacing || 0}px`);
+    };
+    // The line being read stays put while the text around it changes size
+    if (typeof Reader !== 'undefined' && Reader.keepLineWhile) Reader.keepLineWhile(setText);
+    else setText();
 
     // Status bar color, overscroll background and every theme / font picker follow the theme (sync included)
     this.applyThemeChrome(cur.theme);
@@ -3330,7 +3326,7 @@ const App = {
       }
 
       progressFill.style.width = '100%';
-      progressText.textContent = 'Saving to device storage...';
+      progressText.textContent = 'Opening your book...';
 
       // Cover picked in the upload form beats the one inside the file
       if (this.pendingUploadCover && data.novel_id) {
@@ -3339,8 +3335,8 @@ const App = {
         this.pendingUploadCover = null;
       }
 
-      // Immediately mirror to IndexedDB so novel is bulletproof against any reload/restart
-      await this.updateDeviceMirror();
+      // The library reload below also saves the new book on this device. Waiting for that copy here kept this window
+      // open for seconds on a big library, after the book was already on the shelf.
 
       // Automatic Cloud Push: If running locally on Mac, push novel to Render cloud in background
       const host = window.location.hostname;

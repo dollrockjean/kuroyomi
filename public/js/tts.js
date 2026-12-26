@@ -850,14 +850,14 @@ const TTSEngine = {
   // audio element, which loses the background audio session for good: read aloud went quiet the moment
   // he tabbed out (2026-11-25). So in the background keep the session alive on silence and try the
   // cloud voice again; after a few tries skip the line. Returns true when it took over.
-  holdInBackgroundInsteadOfDevice(index, why) {
+  holdInBackgroundInsteadOfDevice(index, why, serverDown = false) {
     if (!document.hidden || !this.audioElement) return false;
     const sessionId = this.playbackSessionId;
     this._bgRetry = (this._bgRetryIndex === index) ? (this._bgRetry || 0) + 1 : 1;
     this._bgRetryIndex = index;
     this.isLoading = false;
     this.holdAudioSession();
-    if (this._bgRetry > 4) {
+    if (this._bgRetry > (serverDown ? this.SERVER_DOWN_BG_TRIES : 4)) {
       this.logEvent(`paragraph ${index}: cloud voice failed ${this._bgRetry - 1} times in the background (${why}), skipping it`);
       this._bgRetry = 0;
       setTimeout(() => {
@@ -866,6 +866,7 @@ const TTSEngine = {
       return true;
     }
     this.logEvent(`paragraph ${index}: cloud voice failed in the background (${why}), holding audio and retrying (${this._bgRetry})`);
+    if (serverDown) this.expectQuiet(2500 * this._bgRetry);
     setTimeout(() => {
       if (this.playbackSessionId === sessionId && this.isPlaying && !this.isPaused) {
         if (!document.hidden) this._bgRetry = 0;
@@ -873,6 +874,29 @@ const TTSEngine = {
       }
     }, 2500 * this._bgRetry);
     return true;
+  },
+
+  // A line can fail because of the line, or because the whole server is away for a moment (a restart, a new
+  // version going live). Skipping lines is only right for the first: a 40 second restart used to lose three
+  // lines and then stop the voice (2026-12-25). Asks the server's own health page to tell the two apart.
+  SERVER_DOWN_BG_TRIES: 10,
+  // A wait we chose ourselves: neither the watchdog nor the line timeout may take it for a stuck line and move on
+  expectQuiet(ms) {
+    this._lastProgressAt = Date.now() + ms;
+    this._lineStallMs = 0;
+  },
+  async serverIsAway() {
+    if (navigator.onLine === false) return false;   // no signal has its own handling
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store', signal: controller.signal });
+      return !res.ok;
+    } catch (e) {
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
   },
 
   // The phone's own voice is a last resort that most listeners hate, so it is only used when the
@@ -896,6 +920,8 @@ const TTSEngine = {
     this._fgRetryIndex = index;
     this.isLoading = false;
     const waits = [1500, 3000, 5000, 8000, 12000, 15000];
+    // The server is away: keep this line and keep asking for about three minutes, then pause as before
+    if (why === 'server away') waits.push(15000, 15000, 15000, 15000, 15000, 15000, 15000, 15000, 15000);
     // The server answered and refused this line (not offline): retry, then skip it and read on. Three
     // skipped in a row means the voice itself is down, which ends in the pause below.
     if (this._fgRetry > 2 && why === 'line' && navigator.onLine !== false && (this._skipRun || 0) < 3) {
@@ -919,8 +945,9 @@ const TTSEngine = {
     }
     this.logEvent(`paragraph ${index}: voice failed (${why}), asking again (${this._fgRetry}/${waits.length})`);
     if (this._fgRetry === 2 && window.App && typeof window.App.showToast === 'function') {
-      window.App.showToast('The voice is slow, trying again…');
+      window.App.showToast(why === 'server away' ? 'BYoB is restarting. The voice carries on by itself.' : 'The voice is slow, trying again…');
     }
+    if (why === 'server away') this.expectQuiet(waits[this._fgRetry - 1]);
     setTimeout(() => {
       if (this.playbackSessionId === sessionId && this.isPlaying && !this.isPaused) this.speakParagraph(index);
     }, waits[this._fgRetry - 1]);
@@ -3098,9 +3125,11 @@ const TTSEngine = {
         return;
       }
       if (this.isNoSignal()) this.warnRanOut(document.hidden);
-      if (this.holdInBackgroundInsteadOfDevice(index, err && err.name ? err.name : 'error')) return;
       const lineOnly = /returned status (?!429)/.test((err && err.message) || '');
-      if (this.retryCloudInsteadOfDevice(index, lineOnly ? 'line' : (err && err.name ? err.name : 'error'))) return;
+      const away = await this.serverIsAway();
+      if (this.playbackSessionId !== sessionId || !this.isPlaying || this.isPaused) return;
+      if (this.holdInBackgroundInsteadOfDevice(index, away ? 'server away' : (err && err.name ? err.name : 'error'), away)) return;
+      if (this.retryCloudInsteadOfDevice(index, away ? 'server away' : lineOnly ? 'line' : (err && err.name ? err.name : 'error'))) return;
       this.logEvent(`cloud voice failed (${err && err.name ? err.name : 'error'}), using device voice for paragraph ${index}`);
       console.warn('Cloud TTS synthesis failed, using device voice fallback for this paragraph:', err);
       this.releaseAudioSession();

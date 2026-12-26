@@ -10,6 +10,8 @@
 //   long-line-plays     audio that is really moving must never be cut off by the line timeout
 //   bad-line-keeps-voice  the PC voice cannot read one line: only that line uses Edge, the book stays on the PC voice
 //   cloud-down-asks-again  the voice cannot be reached and Device voice backup is off: ask again, never speak with the phone's voice
+//   server-away(-hidden)  the whole server is gone for 40 s (a restart), page showing or hidden: keep the line, then carry on.
+//                       Waits run 20 times faster here.
 //   device-ios          the phone's voice: late voice list, tap unlock, cancel-then-speak, not-allowed
 //   lockscreen-*        the real media-session handlers (car / lock screen) and the audio element's own events:
 //                       skip-offline, interrupted, route-delay, route-stuck, dead-element, nothing
@@ -24,10 +26,16 @@ const ttsPath = process.env.TTS_JS_PATH ? path.resolve(process.env.TTS_JS_PATH) 
 const noop = () => {};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const AWAY = /^server-away/.test(scenario);
+const awayUntil = Date.now() + 2000;
 const fetched = [];
 const relayCalls = [];     // relay-out-of-time: the lines asked of the PC voice
 function fakeFetch(url, opts) {
   const u = new URL(url, 'https://byob.test');
+  if (AWAY && Date.now() < awayUntil) {
+    if (u.pathname === '/api/tts/speak') fetched.push(u.searchParams.get('text'));
+    return Promise.resolve({ ok: false, status: 503, headers: { get: () => null }, json: async () => ({}), blob: async () => new Blob([]) });
+  }
   if (u.pathname !== '/api/tts/speak') return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
   const text = u.searchParams.get('text');
   fetched.push(text);
@@ -169,6 +177,8 @@ const paragraphs = {
   'stall-moving': ['Line zero here.', 'Line one here.'],
   'refused-line-skips': ['Refused line here.', 'The line after it.'],
   'slow-pc-line': ['Placeholder line.'],
+  'server-away': ['Line zero here.', 'Line one here.', 'Line two here.', 'Line three here.', 'Line four here.'],
+  'server-away-hidden': ['Line zero here.', 'Line one here.', 'Line two here.', 'Line three here.', 'Line four here.'],
 }[scenario];
 const els = paragraphs.map((t) => ({
   innerText: t, textContent: t,
@@ -194,7 +204,7 @@ const skew = { ms: 0 };
 class SkewDate extends Date { static now() { return super.now() + skew.ms; } }
 const toasts = [];
 const tankNotes = [];
-if (scenario === 'refused-line-skips' || scenario === 'slow-pc-line') win.App = { showToast: (m) => toasts.push(m) };
+if (AWAY || scenario === 'refused-line-skips' || scenario === 'slow-pc-line') win.App = { showToast: (m) => toasts.push(m) };
 if (/^stall-/.test(scenario)) {
   win.App = { showToast: (m) => toasts.push(m) };
   const clip = () => new Blob([new Uint8Array(400).fill(7)]);
@@ -219,14 +229,14 @@ const sandbox = {
   document: {
     querySelectorAll: () => [], querySelector: () => null, getElementById: () => null,
     addEventListener: noop, createElement: () => ({ style: {}, appendChild: noop, setAttribute: noop }),
-    body: { appendChild: noop }, hidden: false,
+    body: { appendChild: noop }, hidden: scenario === 'server-away-hidden',
     documentElement: { scrollHeight: 1000 },
   },
   navigator: { onLine: scenario !== 'ellipsis-device', userAgent: 'node', mediaSession },
   localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
   Storage: { getUserId: () => 'usr_test', getLocalSettings: () => ({}), setLocalSettings: noop },
   fetch: fakeFetch,
-  AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+  AbortController, setTimeout: AWAY ? (fn, ms) => setTimeout(fn, (ms || 0) / 20) : setTimeout, clearTimeout, setInterval, clearInterval,
   console: { log: noop, warn: noop, error: noop }, URL, Blob, Date: /^stall-/.test(scenario) ? SkewDate : Date, Math, JSON, Promise, Set, Map, Uint8Array,
   performance: { now: () => Date.now() },
   Audio: fakeAudio,
@@ -325,6 +335,14 @@ async function tick(n, ms) {
     out.isPlaying = T.isPlaying;
     out.fetched = fetched;
     out.toasts = toasts;
+  } else if (AWAY) {
+    T.start(0);
+    await sleep(1900);
+    out.whileAway = { index: T.currentIndex, isPaused: T.isPaused };
+    await sleep(2100);
+    out.after = { index: T.currentIndex, isPaused: T.isPaused, isPlaying: T.isPlaying, sound: !!T.audioElement.src && !T.audioElement.paused && !T.audioElement.loop };
+    out.toasts = toasts;
+    out.events = events;
   } else if (scenario === 'slow-pc-line') {
     out.defaultMode = T.engineModeAtLoad;
     T.engineMode = 'kokoro';

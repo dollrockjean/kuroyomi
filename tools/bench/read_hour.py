@@ -10,6 +10,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--root", required=True); ap.add_argument("--seed-db", required=True); ap.add_argument("--out", required=True)
 ap.add_argument("--minutes", type=float, default=60); ap.add_argument("--dwell", type=float, default=9)
 ap.add_argument("--port", type=int, default=28793); ap.add_argument("--only", default="")
+ap.add_argument("--browser", default="", help="a Chromium program to use instead of Edge (the Mac has no Edge)")
+ap.add_argument("--server-python", default=sys.executable, help="Python that has the packages the app needs")
 a = ap.parse_args()
 a.root, a.seed_db, a.out = map(os.path.abspath, (a.root, a.seed_db, a.out))
 HERE = os.path.dirname(os.path.abspath(__file__)); BASE = f"http://127.0.0.1:{a.port}"
@@ -27,7 +29,7 @@ class Server:
         with socket.socket() as k:
             if k.connect_ex(("127.0.0.1", a.port)) == 0: raise SystemExit("something else answers on this port")
         s.err = open(os.path.join(a.out, "server-errors.txt"), "a")
-        s.p = subprocess.Popen([sys.executable, "-X", "utf8", os.path.join(HERE, "bench_server.py"), "--root", a.root, "--db", s.db, "--port", str(a.port),
+        s.p = subprocess.Popen([a.server_python, "-X", "utf8", os.path.join(HERE, "bench_server.py"), "--root", a.root, "--db", s.db, "--port", str(a.port),
                                 "--log", s.log, "--cpu-scale", "2"], stdout=subprocess.PIPE, stderr=s.err, text=True)
         while "ready" not in (l := s.p.stdout.readline()):
             if not l: raise SystemExit("the test server did not start")
@@ -154,8 +156,13 @@ class Person:
         await s.scroll(l["ih"] * .8); m = await s.look()
         if await s.sheet(): await s.wrong("a swipe opened the menu"); await s.close_menu()
         elif m["ch"] == l["ch"] and m["y"] <= l["y"] + 20: await s.wrong("scrolling did nothing", (l["y"], m["y"], m["over"]))
+    async def at_end(s):
+        return await s.p.evaluate("document.getElementById('readerChapterEndTipText').textContent") == "End of novel"
     async def next_chapter(s, l):
         """On from the last line the way the page itself says: keep scrolling down."""
+        if await s.at_end():
+            if await s.p.locator("#footerNextBtn").is_visible(): await s.wrong("the last chapter still shows a Next button")
+            await s.shot("end-of-book"); return
         t = time.time()
         for k in range(60):
             m = await s.look()
@@ -174,7 +181,7 @@ class Person:
         else: await s.wrong("next chapter did not open in 25 s", m); return
         took = time.time() - t; await s.wait(.8); m = await s.look()
         if m["ch"] != l["ch"] + 1: await s.wrong("next chapter skipped or fell back", (l["ch"], m["ch"]))
-        if m["y"] > (500 if s.phone else 150): await s.wrong("next chapter did not start at its top", m["y"])
+        if m["y"] > (120 if s.phone else 150): await s.wrong("next chapter did not start at its top", m["y"])
         s.turns = getattr(s, "turns", []) + [round(took, 2)]
         if took > 6 and not s.expect_net: await s.wrong(f"next chapter took {took:.1f} s")
     async def read(s, book):
@@ -232,7 +239,7 @@ class Person:
         if s.rng.random() < .5:
             try: await s.press("#quickSheetBionicBtn" if s.phone else s.rng.choice(["#panelModeBionicBtn", "#panelModeStandardBtn"])); await s.wait(.5)
             except Exception as e: await s.wrong("could not press bionic", str(e)[:200])
-        await s.close_menu(); await s.wait(.8); m = await s.same(b, "changing how the text looks", 2)
+        await s.close_menu(); await s.wait(.8); m = await s.same(b, "changing how the text looks", 1)
         if m["wide"] > 2: await s.wrong("the page is wider than the screen after a text change", m["wide"])
     async def chapters(s):
         s.note("find a chapter in the list"); b = await s.look()
@@ -329,26 +336,36 @@ class Person:
     async def add_book(s):
         s.note("add a book file and read it"); keep = s.book; await s.library(); await s.press("#uploadNovelBtn"); await s.wait(.6)
         await s.p.set_input_files("#epubFileInput", {"name": "Harbor Bell.epub", "mimeType": "application/epub+zip", "buffer": epub()}); await s.wait(.8); await s.shot("add-book")
-        await s.press("#startUploadBtn"); t = time.time(); card = s.p.locator(".novel-card,.novel-card-list").filter(has_text="Harbor Bell")
-        while time.time() - t < 40 and not await card.count(): await s.wait(.3)
-        if not await card.count(): await s.wrong("the added book never showed up", (await s.look())["toast"]); return
-        await s.wait(1.5); await s.settled(); await s.read(await card.first.locator('.read-novel-btn').get_attribute('data-id')); await s.wait(2)
+        await s.press("#startUploadBtn"); t = time.time()  # the app opens the new book by itself
+        while time.time() - t < 40 and not ((l := await s.look())["reading"] and l["n"] and l["title"].startswith("Harbor Bell")): await s.wait(.1)
+        if not l["reading"]: await s.wrong("the added book did not open by itself", l["toast"]); return
+        s.opened = round(time.time() - t, 1); say(s.name, "the added book opened after", s.opened, "s")
+        await s.wait(1); await s.library(); await s.wait(1)
         if "&amp;" in await s.p.evaluate("document.getElementById('libraryView').textContent"): await s.wrong("a title shows &amp; in the library")
-        await s.wait(1); l = await s.look()
+        await s.read(l["novel"]); await s.wait(1); l = await s.look()
         if not l["reading"] or l["words"] < 200: await s.wrong("the added book does not open", l); return
         await s.shot("added-book"); txt = await s.p.evaluate("document.getElementById('readerContent').innerText")
         for want in ("“Wait,” said Mira.", "café", "one lantern", "3rd"):
             if want not in txt: await s.wrong("text of the added book changed", want)
-        s.book = l["novel"]
-        for _ in range(4): await s.page(3)
-        await s.leave_and_return(); await s.read(keep)
+        try:
+            s.book = l["novel"]
+            for _ in range(4): await s.page(3)
+            await s.leave_and_return()
+            for _ in range(80):
+                l = await s.look()
+                if await s.at_end() and l["y"] + l["ih"] >= l["h"] - 60: break
+                await s.page(.3)
+            else: await s.wrong("the added book never came to its end", l)
+            await s.page(1)
+        finally: s.book = keep
+        await s.read(keep)
 
 async def main():
     srv = Server(); prof = [tempfile.mkdtemp(prefix="byobprof") for _ in "ab"]; res = {}
     try:
         async with async_playwright() as pw:
             args = ["--mute-audio", "--autoplay-policy=no-user-gesture-required", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-background-networking", "--disable-sync", "--no-first-run"]
-            kw = dict(channel="msedge", headless=True, args=args)
+            kw = dict(headless=True, args=args, **({"executable_path": a.browser} if a.browser else {"channel": "msedge"}))
             c1 = await pw.chromium.launch_persistent_context(prof[0], viewport={"width": 390, "height": 844}, device_scale_factor=2, has_touch=True, is_mobile=True, **kw)
             c2 = await pw.chromium.launch_persistent_context(prof[1], viewport={"width": 1440, "height": 900}, **kw)
             for c in (c1, c2):

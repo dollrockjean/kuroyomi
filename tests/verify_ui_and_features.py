@@ -191,7 +191,6 @@ async def test_ui():
                 const sheet = document.getElementById('mobileQuickSheet');
                 const backdrop = document.getElementById('quickSheetBackdrop');
                 const floatBar = document.getElementById('readerFloatingBar');
-                const floatBtn = document.getElementById('floatingQuickMenuBtn');
                 const sheetStyle = sheet ? window.getComputedStyle(sheet) : {};
                 const backdropStyle = backdrop ? window.getComputedStyle(backdrop) : {};
                 
@@ -199,7 +198,6 @@ async def test_ui():
                     sheetZIndex: parseInt(sheetStyle.zIndex || '0'),
                     backdropZIndex: parseInt(backdropStyle.zIndex || '0'),
                     floatBarDisplay: floatBar ? floatBar.style.display : '',
-                    floatBtnDisplay: floatBtn ? floatBtn.style.display : ''
                 };
             })()
             """)
@@ -207,7 +205,6 @@ async def test_ui():
             assert sheet_data["sheetZIndex"] >= 250, f"Quick sheet z-index should be >= 250, got {sheet_data['sheetZIndex']}"
             assert sheet_data["backdropZIndex"] >= 240, f"Backdrop z-index should be >= 240, got {sheet_data['backdropZIndex']}"
             assert sheet_data["floatBarDisplay"] == "none", "Floating bar should be hidden when quick sheet is open!"
-            assert sheet_data["floatBtnDisplay"] == "none", "Floating quick menu button should be hidden when quick sheet is open!"
 
             print("--- 5. Testing Line Spacing & Letter Spacing Steppers ---")
             spacing_stepper_result = await eval_js(ws, """

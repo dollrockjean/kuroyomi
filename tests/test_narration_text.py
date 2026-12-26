@@ -107,7 +107,7 @@ class NarrationTextTest(unittest.TestCase):
         cases = self._cases()
         harness = os.path.join(os.path.dirname(os.path.abspath(__file__)), "normalize_harness.js")
         res = subprocess.run(["node", harness], input=json.dumps([c[0] for c in cases]),
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
         for (raw, want), got in zip(cases, json.loads(res.stdout)):
             self.assertEqual(got, want, f"app rule for {raw!r}")

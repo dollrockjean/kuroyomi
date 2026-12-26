@@ -1129,8 +1129,7 @@ body.reading-mode .main-content {
 #readerMenuBtn,
 #drawerBackToLibraryBtn,
 #footerLibraryBtn,
-#footerMenuBtn,
-#floatingQuickMenuBtn {
+#footerMenuBtn {
   cursor: pointer;
   position: relative;
   z-index: 160;
@@ -1174,7 +1173,6 @@ body.reading-mode .main-content {
   font-size: var(--reader-font-size);
   line-height: var(--reader-line-height);
   letter-spacing: var(--reader-letter-spacing, 0px);
-  transition: max-width 0.2s ease, font-size 0.15s ease;
   box-sizing: border-box;
   cursor: pointer; /* Centerscreen tap indicator */
 }
@@ -1301,37 +1299,6 @@ body.reading-mode .main-content {
   border: none;
   box-shadow: none;
   font-size: 12px;
-}
-
-/* Floating Discreet Menu Toggle Button (Always accessible) */
-.floating-quick-menu-btn {
-  position: fixed;
-  bottom: calc(20px + var(--safe-bottom));
-  right: 20px;
-  z-index: 155;
-  height: 40px;
-  padding: 0 14px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  border: 1px solid var(--border-color);
-  box-shadow: var(--shadow-card);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 600;
-  transition: transform 0.2s ease, background 0.15s ease;
-}
-
-.floating-quick-menu-btn:hover {
-  background: var(--bg-hover);
-  transform: scale(1.04);
-}
-
-.floating-quick-menu-btn:active {
-  transform: scale(0.95);
 }
 
 /* Active Floating Pill for Auto-Scroll */
@@ -3605,11 +3572,6 @@ dfn .bionic-fixation,
     left: 50%;
     transform: translateX(-50%);
     bottom: calc(18px + var(--safe-bottom));
-  }
-
-  /* Hide floating menu badge on mobile (access via center-tap quick sheet or auto-revealing top bar) */
-  .floating-quick-menu-btn {
-    display: none !important;
   }
 
   .overscroll-indicator {

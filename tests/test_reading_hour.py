@@ -39,6 +39,16 @@ class Reading(unittest.TestCase):
         self.assertAlmostEqual(o['y'], 6090, delta=6)
         self.assertEqual(o['barSlide'], 3000)  # the address bar sliding away must not move the page
 
+    def test_changing_the_text_keeps_the_line(self):
+        o = run('text')
+        for step in ('before', 'bigger', 'redrawn'):
+            self.assertEqual(o[step][0], 20, step)
+            self.assertAlmostEqual(o[step][1], 31, delta=1, msg=step)
+        self.assertEqual((o['gives'], o['top'], o['library']), (7, 0, 5000))
+
+    def test_a_new_chapter_starts_at_its_first_line_after_a_pull(self):
+        self.assertEqual(run('glide'), {'glide': 0, 'finger': 200, 'later': 300})
+
     def test_the_tap_that_opens_the_menu_does_not_close_it(self):
         self.assertEqual(run('tap'), {'opened': 1, 'sameTap': True, 'nextTap': False})
 
@@ -46,10 +56,25 @@ class Reading(unittest.TestCase):
         self.assertEqual(run('titles'), {'tag': 'Vol. 1, Chap. 1: The Harbor & the Bell', 'plain': 'Tom & Jerry', 'none': '', 'same': 'A < B'})
 
 
+class AddingABook(unittest.TestCase):
+    def test_the_window_does_not_wait_for_the_whole_library_to_be_copied(self):
+        src = text('public', 'js', 'app.js')
+        upload = src[src.index('  async performUpload('):src.index('  switchView(')]
+        self.assertNotIn('await this.updateDeviceMirror', upload)
+        self.assertIn('loadLibrary()', upload)  # this reload saves the copy on the device
+
+
 class Looks(unittest.TestCase):
     def test_stop_scrolling_button_can_be_read(self):
         rule = re.search(r'\.quick-autoscroll-stop-btn \{(.*?)\}', text('public', 'css', 'brutalist.css'), re.S).group(1)
         self.assertIn('color: #fff !important', rule)
+
+    def test_no_menu_button_lies_over_the_bar_at_the_end_of_a_chapter(self):
+        for f in (('index.html',), ('js', 'app.js'), ('css', 'brutalist.css'), ('css', 'refresh.css')):
+            self.assertNotRegex(text('public', *f), 'floatingQuickMenuBtn|floating-quick-menu')
+
+    def test_the_last_chapter_offers_no_next_button(self):
+        self.assertIn("setProperty('display', 'none', 'important')", text('public', 'js', 'reader.js'))
 
     def test_page_and_offline_copy_ask_for_the_same_files(self):
         v = re.search(r"ASSET_VERSION = '([^']+)'", text('public', 'sw.js')).group(1)

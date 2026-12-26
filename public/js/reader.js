@@ -371,6 +371,7 @@ const Reader = {
       if (botInd && botInd.classList.contains('armed')) {
         botInd.classList.remove('armed');
         botInd.style.opacity = '0';
+        this._pulledAt = Date.now();
         this.loadNextChapter();
       } else if (botInd) {
         botInd.style.opacity = '0';
@@ -495,6 +496,7 @@ const Reader = {
       clearTimeout(timer);
       timer = setTimeout(note, Math.max(150, holdUntil - Date.now()));
     };
+    this.notePlace = rest;
     window.addEventListener('scroll', rest, { passive: true });
     window.addEventListener('resize', () => {
       if (window.innerWidth === width) return; // the phone's own address bar sliding in or out
@@ -512,6 +514,44 @@ const Reader = {
       setTimeout(put, 250); // the bar's height and late layout settle a moment after the turn
       rest();
     }, { passive: true });
+  },
+
+  // Bigger letters, wider lines or bionic text re-wrap the chapter under the reader. Whatever `change` does to the text,
+  // the line at the top of the screen stays where it was.
+  keepLineWhile(change) {
+    const view = document.getElementById('readerView');
+    const reading = this.currentChapter && view && view.style.display !== 'none' && !this.isRestoringScroll;
+    const { el, index } = reading ? this.getTopVisibleParagraph() : {};
+    if (!el || window.scrollY <= 2) return change();
+    const line = this.getTopInset() + 4;
+    const was = el.getBoundingClientRect();
+    const part = was.height > 0 && was.top < line ? (line - was.top) / was.height : 0;
+    const gap = Math.max(0, was.top - line);
+    const result = change();
+    // Bionic text draws the chapter again, so the paragraph is a new element with the same number
+    const now = el.isConnected ? el : document.querySelectorAll('#readerContent .reader-paragraph, #readerContent .reader-heading')[index];
+    if (now) {
+      const box = now.getBoundingClientRect();
+      const move = box.top + part * box.height - gap - line;
+      if (Math.abs(move) > 1) window.scrollTo({ top: Math.max(0, window.scrollY + move), behavior: 'instant' });
+    }
+    if (this.notePlace) this.notePlace();
+    return result;
+  },
+
+  // The finger that pulled the next chapter in often leaves the page still gliding, and a saved chapter opens at once,
+  // so the glide used to carry on past its first lines. Hold the top until the glide is over or a finger comes down.
+  holdChapterTop() {
+    const until = Date.now() + 900;
+    const hold = () => { if (Date.now() < until && window.scrollY > 0) window.scrollTo(0, 0); };
+    const end = () => {
+      clearTimeout(timer);
+      window.removeEventListener('scroll', hold);
+      ['touchstart', 'wheel', 'keydown'].forEach(t => window.removeEventListener(t, end));
+    };
+    const timer = setTimeout(end, 900);
+    window.addEventListener('scroll', hold, { passive: true });
+    ['touchstart', 'wheel', 'keydown'].forEach(t => window.addEventListener(t, end, { passive: true }));
   },
 
   toggleControls() {
@@ -778,7 +818,8 @@ const Reader = {
           btn.onclick = () => this.loadChapter(target.id, false, false, isPrev);
           btn.title = target.title;
         } else {
-          btn.style.display = 'none';
+          // 'important': the phone styles force these two buttons on, and a last chapter has no next one
+          btn.style.setProperty('display', 'none', 'important');
         }
       };
 
@@ -912,6 +953,7 @@ const Reader = {
         });
       } else {
         window.scrollTo(0, 0);
+        if (!isTtsAdvance && Date.now() - (this._pulledAt || 0) < 1500) this.holdChapterTop();
         this.saveCurrentProgress(0, 0, true);
       }
 
@@ -1487,12 +1529,10 @@ const Reader = {
     this.applyBionicSettings();
 
     if (this.currentChapter && document.getElementById('readerView').style.display !== 'none') {
-      const scrollPos = window.scrollY;
-      this.renderChapterHtml(this.currentChapter);
+      this.keepLineWhile(() => this.renderChapterHtml(this.currentChapter));
       if (window.TTS && window.TTS.refreshParagraphs) {
         window.TTS.refreshParagraphs();
       }
-      window.scrollTo({ top: scrollPos, behavior: 'instant' });
     }
   },
 
@@ -1533,7 +1573,7 @@ const Reader = {
     if (!window.ReaderSettings) window.ReaderSettings = {};
     window.ReaderSettings.bionic_size = s;
 
-    this.applyBionicSettings();
+    this.keepLineWhile(() => this.applyBionicSettings());
 
     // If Bionic reading is currently OFF, turn it ON automatically when user adjusts fixation size!
     if (!window.ReaderSettings.bionic_reading) {
