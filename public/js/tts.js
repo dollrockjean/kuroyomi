@@ -1621,9 +1621,19 @@ const TTSEngine = {
     const p = pitchVal === undefined ? this.pitch : pitchVal;
     const e = engine === undefined ? this.engineForNextFetch() : engine;
     // Edge keeps the original key shape so audio already cached on his phone still counts.
-    return e === 'kokoro'
+    const key = e === 'kokoro'
       ? `k:${this.kokoroVoiceFor(v)}_1.0_${clean}`
       : `${v}_1.0_${p}_${clean}`;
+    return key + (this.TWO_WAY_WORDS.test(clean) ? '|' + this.SPEECH_RULES : '');
+  },
+
+  // Words said two ways (bow, resume, wound...). The server decides which (tools/pronounce.py), but a clip
+  // already on the phone would keep playing the old, wrong one, so lines holding such a word carry the
+  // rule version. Same value as VERSION there: tests/test_two_way_words.py checks both.
+  SPEECH_RULES: 'p9',
+  TWO_WAY_WORDS: /(?:^|[^a-z])(?:bass|bow|bows|close|dove|lead|live|minute|read|refuse|resume|resumes|row|rows|sow|tear|tears|wind|winds|wound|r[e\u00e9]sum\u00e9s?|r\u00e9sumes?)(?![a-z\u00e9])/i,
+  rulesParam(text) {
+    return this.TWO_WAY_WORDS.test(text) ? '&r=' + this.SPEECH_RULES : '';
   },
 
   engineStorageKey: 'byob_tts_engine',
@@ -2244,7 +2254,8 @@ const TTSEngine = {
           + `&text=${encodeURIComponent(cleanSpeechText)}`
           + `&voice=${encodeURIComponent(voiceId)}`
           + `&kvoice=${encodeURIComponent(kvoiceId)}`
-          + `&rate=${encodeURIComponent('+0%')}&pitch=${encodeURIComponent(this.getPitchParam(pVal))}`;
+          + `&rate=${encodeURIComponent('+0%')}&pitch=${encodeURIComponent(this.getPitchParam(pVal))}`
+          + this.rulesParam(cleanSpeechText);
         // A busy server (503 "temporarily loaded", 429 rate limit) is not a missing PC: wait a moment and
         // ask again, and never start the 20 s Edge window for it. Treating it as "PC down" is what made
         // long listens drop to Edge after several minutes, once look-ahead requests piled up.
@@ -2366,7 +2377,7 @@ const TTSEngine = {
         return this.blobCache.get(edgeKey);
       }
       const pitchParam = this.getPitchParam(pVal);
-      const url = `/api/tts/speak?text=${encodeURIComponent(cleanSpeechText)}&voice=${encodeURIComponent(voiceId)}&rate=${encodeURIComponent('+0%')}&pitch=${encodeURIComponent(pitchParam)}`;
+      const url = `/api/tts/speak?text=${encodeURIComponent(cleanSpeechText)}&voice=${encodeURIComponent(voiceId)}&rate=${encodeURIComponent('+0%')}&pitch=${encodeURIComponent(pitchParam)}${this.rulesParam(cleanSpeechText)}`;
 
       for (let attempt = 0; attempt <= retries; attempt++) {
         const controller = new AbortController();

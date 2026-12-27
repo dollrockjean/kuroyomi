@@ -1091,6 +1091,55 @@ class VoiceServer(ThreadingHTTPServer):
         _thread.start_new_thread(self.process_request_thread, (request, client_address))
 
 
+def stay_ready():
+    """A program started by a scheduled task gets low memory and low disk priority from Windows. After some
+    quiet hours the voice had been moved out of memory and came back at the slowest disk speed: 212, 138 and
+    108 seconds for its first three sentences (2026-12-26), so the site gave up and used the cloud voice.
+    Ask for normal memory and disk priority and keep the model in memory. The processor priority stays low."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    from ctypes import wintypes
+    done = []
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll")
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        me = wintypes.HANDLE(k32.GetCurrentProcess())
+        normal = ctypes.c_ulong(5)
+        if k32.SetProcessInformation(me, 0, ctypes.byref(normal), 4):      # ProcessMemoryPriority
+            done.append("memory normal")
+        normal = ctypes.c_ulong(2)
+        if ntdll.NtSetInformationProcess(me, 33, ctypes.byref(normal), 4) == 0:      # ProcessIoPriority
+            done.append("disk normal")
+
+        class Luid(ctypes.Structure):
+            _fields_ = [("count", wintypes.DWORD), ("low", wintypes.DWORD), ("high", wintypes.LONG),
+                        ("attr", wintypes.DWORD)]
+        token = wintypes.HANDLE()
+        adv.OpenProcessToken(me, 0x28, ctypes.byref(token))
+        want = Luid(1, 0, 0, 2)
+        luid = ctypes.byref(want, 4)
+        if adv.LookupPrivilegeValueW(None, "SeIncreaseWorkingSetPrivilege", luid):
+            adv.AdjustTokenPrivileges(token, False, ctypes.byref(want), 0, None, None)
+        k32.CloseHandle(token)
+
+        class Mem(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+                (n, ctypes.c_size_t) for n in ("peak", "now", "a", "b", "c", "d", "pagefile", "peakpage")]
+        mem = Mem()
+        mem.cb = ctypes.sizeof(mem)
+        k32.K32GetProcessMemoryInfo(me, ctypes.byref(mem), mem.cb)
+        keep = min(int(mem.now), 1536 << 20)
+        k32.SetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+        if k32.SetProcessWorkingSetSizeEx(me, keep, 8 << 30, 1 | 8):      # hard floor, soft ceiling
+            done.append("%d MB kept in memory" % (keep >> 20))
+    except Exception as exc:  # noqa: BLE001
+        done.append("%s: %s" % (type(exc).__name__, exc))
+    return ", ".join(done) or "nothing changed"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=int(os.environ.get("KOKORO_PORT", DEFAULT_PORT)))
@@ -1114,6 +1163,7 @@ def main():
     # games and to Studio. --gpu or BYOB_KOKORO_GPU=1 puts Kokoro back on the card.
     use_gpu = (args.gpu or os.environ.get("BYOB_KOKORO_GPU") == "1") and not args.cpu
     engine = Engine(models, prefer_gpu=use_gpu)
+    log("staying ready: " + stay_ready())
     cache = Cache(cache_dir)
     Handler.engine = engine
     Handler.cache = cache

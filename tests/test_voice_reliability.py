@@ -54,7 +54,7 @@ class HomographTest(unittest.TestCase):
         ("There was a tear in the fabric.", "There was a tair in the fabric."),
         ("A tear rolled down her cheek.", "A tear rolled down her cheek."),
         ("The dragon is still live on air.", "The dragon is still lyve on air."),
-        ("I live in the city.", "I live in the city."),
+        ("I live in the city.", "I liv in the city."),
         ("The disciples bow.", "The disciples bough."),
         ("The bow of the ship dipped.", "The bough of the ship dipped."),
         ("She drew her bow and nocked an arrow.", "She drew her bow and nocked an arrow."),
@@ -71,7 +71,8 @@ class HomographTest(unittest.TestCase):
             self.assertEqual(pronounce.fix(line), want, line)
 
     def test_the_cloud_voice_is_told_about_a_cv_too(self):
-        self.assertEqual(server.normalize_text_for_narration("Send your resume."), "Send your r\u00e9sum\u00e9.")
+        # Spelled out, never accented: the cloud voice says "r\u00e9sum\u00e9" as "re-zoom" (measured 2026-12-26).
+        self.assertRegex(pronounce.fix_edge("Send your resume."), r"^Send your rez+amay\.$|^Send your rezumay\.$")
 
 
 class StopDeadTest(unittest.TestCase):

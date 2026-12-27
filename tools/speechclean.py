@@ -138,6 +138,11 @@ _RESUME_NOUN = re.compile(
 _RESUME_HELPER = re.compile(r"\b(?:let|lets|letting|made|make|makes|saw|watched|helped|help|had|bid)\s+$", re.I)
 
 
+def cv_accents(text):
+    """A half-accented "resumé" gets both accents. Which plain "resume" is a CV is decided in pronounce.py."""
+    return _RESUME_ACCENT.sub(lambda m: m.group(1) + "\u00e9sum\u00e9" + m.group(2), text)
+
+
 def cv_resume(text):
     text = _RESUME_ACCENT.sub(lambda m: m.group(1) + "\u00e9sum\u00e9" + m.group(2), text)
 

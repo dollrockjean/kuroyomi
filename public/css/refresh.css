@@ -541,8 +541,10 @@
   display: block;
   text-align: center;
   padding: 28px 0 calc(18px + var(--safe-bottom));
-  opacity: 0.55;
+  opacity: 0.9;
 }
+
+.logo-version { white-space: nowrap; }
 
 /* Side menu */
 .drawer.master-panel {

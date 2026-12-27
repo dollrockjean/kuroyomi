@@ -29,7 +29,7 @@ class TestTTSAndRebrand(unittest.TestCase):
         self.assertIn('<meta name="apple-mobile-web-app-title" content="BYoB">', html)
         self.assertIn('<div class="logo-icon">B</div>', html)
         self.assertIn('<div class="logo-title">BYoB</div>', html)
-        self.assertIn('<div class="logo-sub">Bring Your Own Books</div>', html)
+        self.assertIn('<div class="logo-sub">Bring Your Own Books<', html)
         self.assertIn('<div class="audiobook-header-title" id="audiobookHeaderTitle">BYoB Audio</div>', html)
         self.assertNotIn("KuroYomi", html)
         self.assertNotIn("kuroyomi", html)

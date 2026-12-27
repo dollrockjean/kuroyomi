@@ -31,7 +31,7 @@ class BackgroundTest(unittest.TestCase):
 
     def test_stale_build_rescue_never_reloads_under_read_aloud(self):
         js = src("app.js")
-        body = js[js.index("async rescueStaleBuild()"):]
+        body = js[js.index("async rescueStaleBuild("):]
         body = body[:body.index("window.location.reload()")]
         self.assertGreaterEqual(body.count("TTSEngine.isPlaying"), 2)
 

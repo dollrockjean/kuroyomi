@@ -278,14 +278,31 @@ const App = {
   // server which build it serves and, if this page is an older one, throw the caches away and load
   // again. A home-screen app has no address bar and no reload button, so without this the only cure
   // for a wedged worker is deleting the app (2026-11-25).
-  async rescueStaleBuild() {
+  RESCUE_WAIT_MS: 15000,
+  UPDATE_CHECK_GAP_MS: 20000,
+  _lastUpdateCheck: 0,
+  _rescuing: false,
+
+  // Called on every way back into the app: brought to the front, restored from memory, back online, and
+  // every ten minutes while it stays open.
+  async checkForUpdate(reg) {
+    if (this._rescuing || document.visibilityState === 'hidden') return;
+    if (Date.now() - this._lastUpdateCheck < this.UPDATE_CHECK_GAP_MS) return;
+    this._lastUpdateCheck = Date.now();
+    this._rescuing = true;
+    try {
+      if (reg) reg.update().catch(() => {});
+      await this.rescueStaleBuild(reg);
+    } finally {
+      this._rescuing = false;
+    }
+  },
+
+  async rescueStaleBuild(reg) {
     const running = this.runningBuild();
     if (!running) return;
     // Never reload under read aloud: it would cut him off mid-sentence
     if (typeof TTSEngine !== 'undefined' && TTSEngine.isPlaying) return;
-    try {
-      if (sessionStorage.getItem('byob_rescued') === '1') return;
-    } catch (e) {}
     try {
       const res = await fetch('/sw.js', { cache: 'reload' });
       if (!res || !res.ok) return;
@@ -293,9 +310,21 @@ const App = {
       const m = text.match(/ASSET_VERSION\s*=\s*'([0-9.]+)'/);
       const served = m ? m[1] : '';
       if (!served || served === running) return;
+      // One try per served version, again after half an hour. "Once per session" was wrong: a home-screen
+      // app's session lasts for days, so it used up its one try and then stayed old (2026-12-26).
+      const mark = served + '|';
+      let tried = '';
+      try { tried = sessionStorage.getItem('byob_rescued_for') || ''; } catch (e) {}
+      if (tried.startsWith(mark) && Date.now() - Number(tried.slice(mark.length)) < 1800000) return;
+      // The new worker normally does this by itself: give it a moment before throwing caches away.
+      if (reg) {
+        await reg.update().catch(() => {});
+        await new Promise((done) => setTimeout(done, this.RESCUE_WAIT_MS));
+        if (typeof TTSEngine !== 'undefined' && TTSEngine.isPlaying) return;
+      }
       console.warn('[SW] This app is build ' + running + ' but the server serves ' + served
         + '; clearing caches and reloading.');
-      try { sessionStorage.setItem('byob_rescued', '1'); } catch (e) {}
+      try { sessionStorage.setItem('byob_rescued_for', mark + Date.now()); } catch (e) {}
       if (window.caches) {
         const keys = await caches.keys();
         await Promise.all(keys.map((k) => caches.delete(k)));
@@ -343,7 +372,7 @@ const App = {
 
       // Register Service Worker for Mobile PWA Offline Reading
       if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('/sw.js').then((reg) => {
+        navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then((reg) => {
           console.log('[SW] ServiceWorker registered with scope:', reg.scope);
           if (reg.waiting) {
             reg.waiting.postMessage({ type: 'SKIP_WAITING' });
@@ -361,11 +390,13 @@ const App = {
           };
           // A home-screen app can run for days without ever loading a page, so ask on purpose:
           // once now, and again each time he brings it back to the front.
-          reg.update().catch(() => {});
+          App.checkForUpdate(reg);
+          window.addEventListener('pageshow', (e) => { if (e.persisted) App.checkForUpdate(reg); });
+          window.addEventListener('online', () => App.checkForUpdate(reg));
+          setInterval(() => App.checkForUpdate(reg), 600000);
           document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
-              reg.update().catch(() => {});
-              App.rescueStaleBuild();
+              App.checkForUpdate(reg);
               if (typeof TTSEngine !== 'undefined' && !TTSEngine.servedBuild && typeof TTSEngine.loadBuildReport === 'function') {
                 TTSEngine.loadBuildReport();
               }
@@ -373,6 +404,7 @@ const App = {
           });
         }).catch((err) => {
           console.warn('[SW] ServiceWorker registration failed:', err);
+          App.checkForUpdate(null);
         });
 
         let refreshing = false;
@@ -403,8 +435,6 @@ const App = {
             reloadOnce();
           }
         });
-
-        this.rescueStaleBuild();
       }
 
       // 3. Show the library as this device last saw it, then connect to the sync service & fetch cloud account
@@ -3451,7 +3481,7 @@ const App = {
     if (overlay) overlay.style.display = 'none';
   },
 
-  showToast(msg) {
+  showToast(msg, ms) {
     const container = document.getElementById('toastContainer');
     if (!container) return;
     const toast = document.createElement('div');
@@ -3462,7 +3492,7 @@ const App = {
       toast.style.opacity = '0';
       toast.style.transition = 'opacity 0.3s ease';
       setTimeout(() => toast.remove(), 300);
-    }, 2000);
+    }, ms || 2000);
   }
 };
 
@@ -3473,14 +3503,19 @@ window.TTSEngine = TTSEngine;
 window.SyncService = SyncService;
 window.Storage = Storage;
 
-// Small version tag on the library screen: asset release 48 shows as 0.4.8, release 50 as 0.5.0
+// The build he is running, in full, under the BYoB name and at the end of the library. It used to drop
+// everything after the dot, so 58.1, 58.2 and 58.3 all read "0.5.8" and an update looked like nothing.
 function showAppVersion() {
   const tag = document.getElementById('appVersionTag');
-  const src = (document.querySelector('script[src*="app.js"]') || {}).src || '';
-  const m = src.match(/[?&]v=(\d+)/);
-  if (!tag || !m) return;
-  const n = parseInt(m[1], 10);
-  tag.textContent = `0.${Math.floor(n / 10)}.${n % 10}`;
+  const build = App.runningBuild();
+  if (!tag || !build) return;
+  tag.textContent = `Version ${build}`;
+  document.querySelectorAll('[data-app-version]').forEach((el) => { el.textContent = ` \u00b7 ${build}`; });
+  try {
+    const seen = localStorage.getItem('byob_seen_build');
+    if (seen !== build && (seen || localStorage.getItem('byob_settings'))) App.showToast(`Updated to version ${build}`, 5000);
+    localStorage.setItem('byob_seen_build', build);
+  } catch (e) {}
 
   // Tap the version three times quickly to see (and copy) what read aloud has been doing on this device
   let taps = [];

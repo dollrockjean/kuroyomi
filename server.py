@@ -66,6 +66,7 @@ HTML_TAG_RE = re.compile(
 )
 
 from tools import speechclean as _speechclean  # noqa: E402
+from tools import pronounce as _pronounce  # noqa: E402
 
 
 def normalize_text_for_narration(text: str) -> str:
@@ -80,9 +81,9 @@ def normalize_text_for_narration(text: str) -> str:
     clean = re.sub(r"<{1,3}\s*([^<>\n]{1,120}?)\s*>{1,3}", r" \1 ", clean)
     clean = re.sub(r"[«‹〈]\s*([^«»‹›〈〉\n]{1,120}?)\s*[»›〉]", r" \1 ", clean)
     # 3a. Sound-only cues become a pause, characters no English voice can say are dropped, stretched
-    # sounds are made sayable, and a CV "resume" is spelled so it is said that way (speechclean.py).
+    # sounds are made sayable (speechclean.py). Words said two ways are settled later, per voice.
     clean = _speechclean.drop_unsayable(_speechclean.sound_cues(clean))
-    clean = _speechclean.cv_resume(_speechclean.unstretch(clean))
+    clean = _speechclean.cv_accents(_speechclean.unstretch(clean))
     # 4. Convert evolution / transition arrows like >> or -> or ==> into natural spoken pauses
     clean = re.sub(r">>+|—>|->|==>|=>|→|⇒", " — evolving to — ", clean)
     # 5. Convert double colons into single colon
@@ -664,6 +665,8 @@ def synthesize_speech(text, voice="en-US-BrianNeural", rate="+0%", pitch="+0Hz",
     voice = english_only_voice(voice)
     if voice not in VALID_VOICES:
         voice = "en-US-BrianNeural"
+    # bow, resume, lead, read, wind, tear, live, wound, row, close: this voice does not tell them apart.
+    clean_text = _pronounce.fix_edge(clean_text)
 
     norm_rate = normalize_rate(rate)
     norm_pitch = normalize_pitch(pitch)
