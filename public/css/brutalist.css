@@ -54,6 +54,7 @@
    solid fixed bar more than 10px tall sits at the top edge. An icon added while the page asked for an
    opaque status bar reports an inset of 0, so keep a floor. */
 :root.ios-app { --safe-top: max(env(safe-area-inset-top, 0px), 12px); }
+:root.ios-app.ios-full { --safe-top: max(env(safe-area-inset-top, 0px), 62px); }
 
 /* The clock is white in this mode, so light themes get a dark strip or it could not be read. */
 :root[data-theme="monochrome-light"], :root[data-theme="webnovel-paper"],

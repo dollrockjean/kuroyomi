@@ -15,6 +15,13 @@
     (function () {
       // iPhone home-screen app: keeps the strip under the clock from collapsing (brutalist.css)
       if (navigator.standalone) document.documentElement.classList.add('ios-app');
+      // An old icon can report a clock height of 0 while the page still fills the whole screen
+      function underClock() {
+        document.documentElement.classList.toggle('ios-full', !!navigator.standalone && innerHeight >= screen.height - 1
+          && (screen.width === 440 || screen.width === 402));
+      }
+      underClock();
+      ['load', 'resize', 'pageshow'].forEach(function (e) { window.addEventListener(e, underClock); });
       var bgs = { 'monochrome-dark': ['#141518', '#f3f4f6'], 'graphite-dark': ['#2a2a2a', '#ececec'], 'warm-dark': ['#221d19', '#f0e6d8'],
         'sepia-dark': ['#2b2419', '#e9dcc3'], 'forest-dark': ['#1b2420', '#e4ece6'], 'plum-dark': ['#221c2a', '#ece6f2'],
         'nord-dark': ['#2e3440', '#eceff4'], 'webnovel-dark': ['#23272e', '#e2e8f0'], 'webnovel-ocean': ['#0f172a', '#cbd5e1'],
