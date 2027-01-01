@@ -43,13 +43,16 @@ class TwoWayWords(unittest.TestCase):
 
 class PhoneShell(unittest.TestCase):
     def test_no_script_changes_the_status_bar_style(self):
+        # black-translucent makes iOS 26 and newer blur the top of the app whatever the page does
         html = read("public", "index.html")
-        self.assertIn('name="apple-mobile-web-app-status-bar-style" content="black-translucent"', html)
+        self.assertIn('name="apple-mobile-web-app-status-bar-style" content="default"', html)
         self.assertEqual(html.count("apple-mobile-web-app-status-bar-style"), 1)
 
     def test_the_strip_under_the_clock_cannot_collapse(self):
         css = read("public", "css", "brutalist.css")
-        self.assertRegex(css, r":root\.ios-app \{ --safe-top: max\(env\(safe-area-inset-top, 0px\), 12px\)")
+        # over 10px on a new icon, and past the blur (105px) on an icon added with the old style
+        self.assertIn("--safe-top: max(12px, calc(env(safe-area-inset-top) + clamp(0px, env(safe-area-inset-top) * 100, 44px)))", css)
+        self.assertIn(":root.ios-app.ios-full { --safe-top: max(106px,", css)
         self.assertIn("if (navigator.standalone) document.documentElement.classList.add('ios-app')", read("public", "index.html"))
         bar = css.split(".reader-top-bar {", 1)[1].split("}", 1)[0]
         self.assertNotIn("backdrop-filter", bar)

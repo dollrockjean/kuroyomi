@@ -50,21 +50,29 @@
   --strip-bg: var(--bg-primary);
 }
 
-/* On the home screen the strip under the clock must never collapse: iOS only skips its own blur when a
-   solid fixed bar more than 10px tall sits at the top edge. An icon added while the page asked for an
-   opaque status bar reports an inset of 0, so keep a floor. */
-:root.ios-app { --safe-top: max(env(safe-area-inset-top, 0px), 12px); }
-:root.ios-app.ios-full { --safe-top: max(env(safe-area-inset-top, 0px), 62px); }
-
-/* The clock is white in this mode, so light themes get a dark strip or it could not be read. */
-:root[data-theme="monochrome-light"], :root[data-theme="webnovel-paper"],
-:root[data-theme="sepia-parchment"], :root[data-theme="webnovel-mint"] {
-  --strip-bg: color-mix(in srgb, var(--bg-primary) 30%, #000);
+/* iOS blurs the top of a Home Screen app unless a solid fixed bar over 10px tall sits at the top edge. An icon added with the
+   old see-through status bar keeps that blur for good, down to about 105px, so there the bar covers all of it (inset + 44px). */
+@supports (-webkit-touch-callout: none) {
+  :root { --safe-top: max(12px, calc(env(safe-area-inset-top) + clamp(0px, env(safe-area-inset-top) * 100, 44px))); }
+  /* the page is under the clock even when iOS reports an inset of 0 */
+  :root.ios-app.ios-full { --safe-top: max(106px, calc(env(safe-area-inset-top) + 44px)); }
 }
-/* ...also over the side menu and dialogs, which are light too and already pad below the clock. */
-:root[data-theme="monochrome-light"] .safe-area-scrim, :root[data-theme="webnovel-paper"] .safe-area-scrim,
-:root[data-theme="sepia-parchment"] .safe-area-scrim, :root[data-theme="webnovel-mint"] .safe-area-scrim {
-  z-index: 1200;
+
+/* Old icon on a phone in dark mode: the clock is white, so light themes get a dark strip or it could not be read. */
+@media (prefers-color-scheme: dark) {
+  :root.ios-full[data-theme="monochrome-light"],
+  :root.ios-full[data-theme="webnovel-paper"],
+  :root.ios-full[data-theme="sepia-parchment"],
+  :root.ios-full[data-theme="webnovel-mint"] {
+    --strip-bg: color-mix(in srgb, var(--bg-primary) 30%, #000);
+  }
+  /* ...also over the side menu and dialogs, which are light too and already pad below the clock. */
+  :root.ios-full[data-theme="monochrome-light"] .safe-area-scrim,
+  :root.ios-full[data-theme="webnovel-paper"] .safe-area-scrim,
+  :root.ios-full[data-theme="sepia-parchment"] .safe-area-scrim,
+  :root.ios-full[data-theme="webnovel-mint"] .safe-area-scrim {
+    z-index: 1200;
+  }
 }
 
 /* 1. Monochrome Dark (Default) */
